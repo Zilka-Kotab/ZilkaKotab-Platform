@@ -1,6 +1,6 @@
 import { withoutStatusSentences } from "./tasks/overview-validation";
 import { hasSamePatentClaimVersions, type PatentClaimVersionSnapshot } from "./tasks/patent-analysis-input";
-import { METRICS, PROMPT_VERSION, SECTIONS, type Section } from "./tasks/patent-analysis-prompt";
+import { METRICS, promptVersionFor, SECTIONS, type Section } from "./tasks/patent-analysis-prompt";
 
 export const ANALYSIS_TYPES = {
   overview: "OVERVIEW",
@@ -21,29 +21,25 @@ export interface AnalysisRunState {
   createdAt: Date;
 }
 
-function isCurrent(run: AnalysisRunState, snapshot: PatentClaimVersionSnapshot[]) {
+/** Current when it matches the section's own prompt version and the patent's current claim versions. */
+function isCurrent(section: Section, run: AnalysisRunState, snapshot: PatentClaimVersionSnapshot[]) {
   return run.provider === "ZK_MANAGED_AI"
-    && (run.providerProvenance as Record<string, unknown> | null)?.promptVersion === PROMPT_VERSION
+    && (run.providerProvenance as Record<string, unknown> | null)?.promptVersion === promptVersionFor(section)
     && hasSamePatentClaimVersions((run.inputProvenance as Record<string, unknown> | null)?.currentClaimVersions, snapshot);
 }
 
-/**
- * The overview is generated once per patent, so any Firm AI overview counts whatever its
- * prompt or claim versions. Metrics follow the current claims and prompt.
- */
-function isUsable(section: Section, run: AnalysisRunState, snapshot: PatentClaimVersionSnapshot[]) {
-  return section === "overview" ? run.provider === "ZK_MANAGED_AI" : isCurrent(run, snapshot);
-}
+const newestFirst = <T extends AnalysisRunState>(runs: T[]) =>
+  [...runs].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 
-/** Newest usable run per section. */
+/** Newest current run per section. */
 export function currentRuns<T extends AnalysisRunState>(
   runs: T[],
   snapshot: PatentClaimVersionSnapshot[],
 ): Partial<Record<Section, T>> {
-  const newestFirst = [...runs].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  const sorted = newestFirst(runs);
   const result: Partial<Record<Section, T>> = {};
   for (const section of SECTIONS) {
-    const run = newestFirst.find((item) => item.analysisType === ANALYSIS_TYPES[section] && isUsable(section, item, snapshot));
+    const run = sorted.find((item) => item.analysisType === ANALYSIS_TYPES[section] && isCurrent(section, item, snapshot));
     if (run) result[section] = run;
   }
   return result;
@@ -60,7 +56,9 @@ export function serializeCurrentAnalysis(
   hasClaims: boolean,
 ) {
   const current = currentRuns(runs, snapshot);
-  const overview = current.overview;
+  // A stale Firm AI overview stays visible until its replacement is saved; it is still listed as missing.
+  const overview = current.overview
+    ?? newestFirst(runs).find((run) => run.analysisType === ANALYSIS_TYPES.overview && run.provider === "ZK_MANAGED_AI");
   return {
     overview: overview ? { summary: withoutStatusSentences(overview.summary), createdAt: overview.createdAt } : null,
     metrics: Object.fromEntries(METRICS.map((metric) => {

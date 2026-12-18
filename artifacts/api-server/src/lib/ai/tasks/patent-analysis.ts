@@ -1,5 +1,7 @@
 import {
   AzureStructuredOutputError,
+  azureTimeoutMilliseconds,
+  deploymentFor,
   generateStructured,
   type AiCallRecord,
   type AiUsageMonitor,
@@ -14,13 +16,51 @@ import {
   type ProhibitedPatentDetail,
 } from "./overview-validation";
 import type { PatentAnalysisInput } from "./patent-analysis-input";
-import { PATENT_ANALYSIS_INSTRUCTIONS, patentAnalysisSchema, PROMPT_VERSION, SECTIONS, type Section } from "./patent-analysis-prompt";
+import {
+  groupOf,
+  instructionsFor,
+  METRICS_PROMPT_VERSION,
+  OVERVIEW_PROMPT_VERSION,
+  patentAnalysisSchema,
+  SECTIONS,
+  type Section,
+  type SectionGroup,
+} from "./patent-analysis-prompt";
 
-export { PROMPT_VERSION } from "./patent-analysis-prompt";
-
-// A ceiling, not a charge: only tokens actually used are billed.
-const MAX_OUTPUT_TOKENS = 12_000;
 const DEFAULT_WEB_SEARCH_CALLS = 4;
+
+interface GroupSettings {
+  task: string;
+  promptVersion: string;
+  /** A ceiling, not a charge: only tokens actually used are billed. It leaves room for reasoning. */
+  maxOutputTokens: number;
+  webSearchMaxCalls: () => number;
+  timeoutMs: () => number;
+}
+
+/** Limits tool calls; one call can contain more than one billed search. A mistyped value turns search off. */
+export function webSearchCallLimit(value = process.env.AI_WEB_SEARCH_MAX_CALLS): number {
+  if (!value?.trim()) return DEFAULT_WEB_SEARCH_CALLS;
+  return /^\d+$/.test(value.trim()) ? Number(value.trim()) : 0;
+}
+
+export const GROUP_SETTINGS: Record<SectionGroup, GroupSettings> = {
+  overview: {
+    task: "patent-overview",
+    promptVersion: OVERVIEW_PROMPT_VERSION,
+    maxOutputTokens: 4_000,
+    webSearchMaxCalls: () => 0,
+    timeoutMs: () => 60_000,
+  },
+  metrics: {
+    task: "patent-metrics",
+    promptVersion: METRICS_PROMPT_VERSION,
+    maxOutputTokens: 12_000,
+    webSearchMaxCalls: () => webSearchCallLimit(),
+    // Reasoning plus web search can run long.
+    timeoutMs: azureTimeoutMilliseconds,
+  },
+};
 
 export type AcceptedSection =
   | { section: "overview"; output: PatentOverviewOutput }
@@ -32,15 +72,9 @@ export interface AnalysisCall {
   accepted: AcceptedSection[];
 }
 
-/** Limits tool calls; one call can contain more than one billed search. A mistyped value turns search off. */
-export function webSearchCallLimit(value = process.env.AI_WEB_SEARCH_MAX_CALLS): number {
-  if (!value?.trim()) return DEFAULT_WEB_SEARCH_CALLS;
-  return /^\d+$/.test(value.trim()) ? Number(value.trim()) : 0;
-}
-
 type RawOutput = Partial<Record<Section, PatentOverviewOutput | MetricOutput>>;
 
-export async function generatePatentAnalysis(options: {
+interface GenerateOptions {
   projectId: number;
   patentId: number;
   input: PatentAnalysisInput;
@@ -50,8 +84,14 @@ export async function generatePatentAnalysis(options: {
   monitor: AiUsageMonitor;
   /** Called after each AI call that produced usable sections, before any retry. */
   save: (call: AnalysisCall) => Promise<void>;
-}): Promise<{ accepted: Section[]; rejected: Section[] }> {
-  let pending = SECTIONS.filter((section) => options.sections.includes(section));
+}
+
+/** One group's call, plus at most one targeted retry for the sections that failed. */
+async function generateGroup(group: SectionGroup, requestedSections: readonly Section[], options: GenerateOptions) {
+  const settings = GROUP_SETTINGS[group];
+  const deployment = deploymentFor(group);
+  if (!deployment) throw new AzureStructuredOutputError("AZURE_NOT_CONFIGURED", "Azure AI deployment is not configured.");
+  let pending = [...requestedSections];
   const accepted: Section[] = [];
   let correction = "";
   let firstAttempt = 1;
@@ -61,15 +101,17 @@ export async function generatePatentAnalysis(options: {
     let result;
     try {
       result = await generateStructured<RawOutput>({
-        task: "patent-analysis",
-        promptVersion: PROMPT_VERSION,
-        instructions: PATENT_ANALYSIS_INSTRUCTIONS,
+        task: settings.task,
+        promptVersion: settings.promptVersion,
+        instructions: instructionsFor(group),
         input: options.input,
         correction: `Return only these sections: ${requested.join(", ")}.${correction}`,
         firstAttempt,
         schema: patentAnalysisSchema(requested),
-        maxOutputTokens: MAX_OUTPUT_TOKENS,
-        webSearchMaxCalls: webSearchCallLimit(),
+        maxOutputTokens: settings.maxOutputTokens,
+        webSearchMaxCalls: settings.webSearchMaxCalls(),
+        deployment,
+        timeoutMs: settings.timeoutMs(),
         projectId: options.projectId,
         patentId: options.patentId,
         client: options.client,
@@ -129,4 +171,36 @@ export async function generatePatentAnalysis(options: {
       rejections.map(({ section, message, detail }) => ` ${section}: ${message}${detail ? ` (${JSON.stringify(detail.slice(0, 300))})` : ""}`).join("")}`;
   }
   return { accepted, rejected: pending };
+}
+
+/**
+ * The overview call, then the metrics call, each on its own deployment. A failed overview never
+ * blocks the metrics; an error is thrown only when nothing at all was saved.
+ */
+export async function generatePatentAnalysis(options: GenerateOptions): Promise<{ accepted: Section[]; rejected: Section[] }> {
+  const accepted: Section[] = [];
+  const rejected: Section[] = [];
+  let firstError: unknown;
+  for (const group of ["overview", "metrics"] as const) {
+    const sections = SECTIONS.filter((section) => groupOf(section) === group && options.sections.includes(section));
+    if (!sections.length) continue;
+    try {
+      const result = await generateGroup(group, sections, options);
+      accepted.push(...result.accepted);
+      rejected.push(...result.rejected);
+    } catch (error) {
+      // Only AI failures move on to the next group; a failed save (the database) stops everything.
+      if (!(error instanceof AzureStructuredOutputError)) throw error;
+      firstError ??= error;
+      rejected.push(...sections);
+      // Nothing else can be sent once a usage limit is reached.
+      if (error.code === "AI_PAUSED") {
+        rejected.push(...SECTIONS.filter((section) => options.sections.includes(section)
+          && !accepted.includes(section) && !rejected.includes(section)));
+        break;
+      }
+    }
+  }
+  if (firstError !== undefined && !accepted.length) throw firstError;
+  return { accepted, rejected };
 }

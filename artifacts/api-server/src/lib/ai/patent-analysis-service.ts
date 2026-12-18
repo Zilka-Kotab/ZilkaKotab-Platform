@@ -8,7 +8,7 @@ import {
 } from "@workspace/db";
 import { withAnalysisLock } from "./analysis-lock";
 import { ANALYSIS_TYPES } from "./analysis-state";
-import { analyzePatent, type AnalysisStore } from "./patent-analysis-core";
+import { analyzePatent, type AnalysisPart, type AnalysisStore } from "./patent-analysis-core";
 import type { CitationInput } from "./tasks/patent-analysis-input";
 import { AzureStructuredOutputError } from "./azure-client";
 import { packAllowsGeneration } from "./case-law-reference-pack";
@@ -52,7 +52,7 @@ function assertPackApproved() {
   if (packAllowsGeneration()) return;
   throw new AzureStructuredOutputError(
     "AI_NOT_APPROVED",
-    "The case-law reference pack is still a draft. Nothing was sent.",
+    "The case-law reference pack is still a draft. No metrics were requested.",
   );
 }
 
@@ -60,6 +60,13 @@ export function createPatentAnalysis(options: {
   patent: typeof monitoredPatentsTable.$inferSelect;
   projectId: number;
   createdById: number;
+  part?: AnalysisPart;
 }) {
-  return analyzePatent({ ...options, store: databaseAnalysisStore, lock: withAnalysisLock, monitor: databaseUsageMonitor, assertCanGenerate: assertPackApproved });
+  return analyzePatent({
+    ...options,
+    store: databaseAnalysisStore,
+    lock: withAnalysisLock,
+    monitor: databaseUsageMonitor,
+    assertCanGenerateMetrics: assertPackApproved,
+  });
 }

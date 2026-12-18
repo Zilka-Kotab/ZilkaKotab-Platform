@@ -1,8 +1,11 @@
 import type { AiUsageMonitor, AzureResponsesClient } from "./azure-client";
 import { ANALYSIS_TYPES, applicableSections, currentRuns, type AnalysisRunState } from "./analysis-state";
-import { generatePatentAnalysis, PROMPT_VERSION } from "./tasks/patent-analysis";
+import { GROUP_SETTINGS, generatePatentAnalysis } from "./tasks/patent-analysis";
 import { buildPatentAnalysisInput, type AnalysisClaim, type CitationInput } from "./tasks/patent-analysis-input";
-import type { Section } from "./tasks/patent-analysis-prompt";
+import { groupOf, promptVersionFor, type Section, type SectionGroup } from "./tasks/patent-analysis-prompt";
+
+/** Which sections a request may generate. */
+export type AnalysisPart = SectionGroup | "all";
 
 export interface AnalysisPatent {
   id: number;
@@ -49,16 +52,20 @@ export async function analyzePatent<Run extends AnalysisRunState>(options: {
   store: AnalysisStore<Run>;
   lock: AnalysisLock;
   monitor: AiUsageMonitor;
-  /** Throws when new analysis must not be generated. */
-  assertCanGenerate: () => void;
+  /** Throws when new metrics must not be generated (the case-law pack). The overview is not gated. */
+  assertCanGenerateMetrics: () => void;
+  /** Defaults to "all": the overview, then the metrics. */
+  part?: AnalysisPart;
   client?: AzureResponsesClient;
 }) {
   const { patent, projectId, createdById, store } = options;
+  const part = options.part ?? "all";
   const load = async () => {
     const [claims, citations] = await Promise.all([store.claims(patent.id), store.citations(patent.id)]);
     const { input, provenance } = buildPatentAnalysisInput(patent, claims, citations);
     const runs = currentRuns(await store.runs(projectId, patent.id), provenance.currentClaimVersions);
-    const missing = applicableSections(input.claims.length > 0).filter((section) => !runs[section]);
+    const missing = applicableSections(input.claims.length > 0)
+      .filter((section) => !runs[section] && (part === "all" || groupOf(section) === part));
     return { input, provenance, runs, missing };
   };
 
@@ -66,16 +73,27 @@ export async function analyzePatent<Run extends AnalysisRunState>(options: {
   const before = await load();
   if (!before.missing.length) return { runs: before.runs, created: [] as Section[], missing: before.missing };
 
-  options.assertCanGenerate();
+  // Without pack approval only the overview may be generated; a metrics-only request is refused.
+  let metricsAllowed = true;
+  if (before.missing.some((section) => groupOf(section) === "metrics")) {
+    try {
+      options.assertCanGenerateMetrics();
+    } catch (error) {
+      if (!before.missing.includes("overview")) throw error;
+      metricsAllowed = false;
+    }
+  }
 
   return options.lock(patent.id, async () => {
     const state = await load();
     if (!state.missing.length) return { runs: state.runs, created: [] as Section[], missing: state.missing };
+    const requested = state.missing.filter((section) => metricsAllowed || groupOf(section) === "overview");
+    if (!requested.length) return { runs: state.runs, created: [] as Section[], missing: state.missing };
     const { accepted, rejected } = await generatePatentAnalysis({
       projectId,
       patentId: patent.id,
       input: state.input,
-      sections: state.missing,
+      sections: requested,
       prohibitedDetails: [
         { label: "patent number", value: patent.patentNumber },
         { label: "patent number", value: patent.patentNumber.replace(/\D/g, "") },
@@ -102,7 +120,8 @@ export async function analyzePatent<Run extends AnalysisRunState>(options: {
             model,
             api: "responses",
             task: call.task,
-            promptVersion: PROMPT_VERSION,
+            promptVersion: promptVersionFor(section),
+            maxOutputTokens: GROUP_SETTINGS[groupOf(section)].maxOutputTokens,
             reasoningEffort: call.reasoningEffort,
             inputTokens: call.inputTokens,
             cachedTokens: call.cachedTokens,
@@ -116,10 +135,11 @@ export async function analyzePatent<Run extends AnalysisRunState>(options: {
         })),
       ),
     });
+    const notRequested = state.missing.filter((section) => !requested.includes(section));
     return {
       runs: currentRuns(await store.runs(projectId, patent.id), state.provenance.currentClaimVersions),
       created: accepted,
-      missing: rejected as readonly Section[],
+      missing: [...rejected, ...notRequested] as readonly Section[],
     };
   });
 }

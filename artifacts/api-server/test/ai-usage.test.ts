@@ -5,7 +5,7 @@ import { createUsageMonitor, type DailyUsage } from "../src/lib/ai/usage-events"
 import { buildUsageReports, type UsageReportEvent } from "../src/lib/ai/usage-report";
 
 const event: AiUsageEventInput = {
-  task: "patent-overview", projectId: 1, patentId: 2, deployment: "d", promptVersion: "v",
+  task: "patent-overview", projectId: 1, patentId: 2, deployment: "d", model: "m-2026", promptVersion: "v",
   reasoningEffort: null, inputTokens: 10, cachedTokens: 0, outputTokens: 5, reasoningTokens: 0,
   maxOutputTokens: 100, webSearchRequests: 0, attempt: 1, durationMs: 1, outcome: "SAVED",
   outcomeReason: null, responseId: "r",
@@ -59,7 +59,7 @@ test("reports total by day and task, per patent, outcomes and ceiling use", () =
   const daily = files["daily-by-task.csv"].trim().split("\n");
   assert.equal(daily.length, 3);
   // 600k input at $1 + 400k cached at $0.50 + 150 output at $10 + 3 searches at $10/1000.
-  assert.match(daily[1], /^2026-11-24,patent-overview,d,2,.*,0\.8315$/);
+  assert.match(daily[1], /^2026-11-24,patent-overview,d,m-2026,2,.*,0\.8315$/);
   const perPatent = files["per-patent.csv"].trim().split("\n");
   assert.match(perPatent[1], /^1,2,patent-overview,2,1,/);
   assert.match(files["outcomes.csv"], /"Bad, reason"/);
@@ -70,4 +70,16 @@ test("reports total by day and task, per patent, outcomes and ceiling use", () =
 test("dollars are blank when prices are not configured", () => {
   const files = buildUsageReports([reportEvent({})], {});
   assert.match(files["daily-by-task.csv"].trim().split("\n")[1], /,$/);
+});
+
+test("prices are found by model first, then by deployment", () => {
+  const price = { inputPerMillion: 1_000_000, cachedInputPerMillion: 0, outputPerMillion: 0, webSearchPerThousand: 0 };
+  const cell = (prices: Parameters<typeof buildUsageReports>[1], overrides: Partial<UsageReportEvent> = {}) =>
+    files(prices, overrides)["daily-by-task.csv"].trim().split("\n")[1].split(",").at(-1);
+  const files = (prices: Parameters<typeof buildUsageReports>[1], overrides: Partial<UsageReportEvent>) =>
+    buildUsageReports([reportEvent({ inputTokens: 1, outputTokens: 0, ...overrides })], prices);
+  assert.equal(cell({ "m-2026": price, d: { ...price, inputPerMillion: 0 } }), "1.0000");
+  assert.equal(cell({ d: price }), "1.0000");
+  assert.equal(cell({ d: price }, { model: null }), "1.0000");
+  assert.equal(cell({ other: price }), "");
 });

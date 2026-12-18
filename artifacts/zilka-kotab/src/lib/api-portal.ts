@@ -106,6 +106,7 @@ export interface ProjectAiConfig {
   allowedProviders: AiProcessingProvider[];
   connected?: boolean;
   currentOverviewPromptVersion?: string;
+  currentMetricsPromptVersion?: string;
 }
 
 export interface NextMaintenanceFee {
@@ -403,8 +404,9 @@ export const createManualAnalysis = (projectId: string, data: { summary: string;
   fetchPortal<{ run: AnalysisRun }>(`/projects/${projectId}/analysis-runs`, { method: 'POST', body: JSON.stringify(data) });
 export const getCitingPatents = (patentId: string) =>
   fetchPortal<{ citingPatents: CitingPatent[] }>(`/patents/${patentId}`);
-export const requestPatentAnalysis = (patentId: string) =>
-  fetchPortal<{ runs: AnalysisRun[]; missing: string[] }>(`/patents/${patentId}/analyses`, {
+export type AnalysisPart = 'overview' | 'metrics';
+export const requestPatentAnalysis = (patentId: string, part: AnalysisPart) =>
+  fetchPortal<{ runs: AnalysisRun[]; missing: string[] }>(`/patents/${patentId}/analyses/${part}`, {
     method: 'POST',
     body: JSON.stringify({}),
   });

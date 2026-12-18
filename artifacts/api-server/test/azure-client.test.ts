@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { APIConnectionTimeoutError } from "openai";
 import {
   AzureStructuredOutputError,
+  deploymentFor,
   generateStructured,
   isAzureConfigured,
   type AzureResponse,
@@ -51,6 +52,60 @@ test("reports configured and unconfigured Azure settings", () => {
   else process.env.AZURE_OPENAI_API_KEY = previous.apiKey;
   if (previous.deployment === undefined) delete process.env.AZURE_OPENAI_DEPLOYMENT;
   else process.env.AZURE_OPENAI_DEPLOYMENT = previous.deployment;
+});
+
+test("each task uses its own deployment setting and falls back to AZURE_OPENAI_DEPLOYMENT", () => {
+  const env = (values: Record<string, string>) => values;
+  assert.equal(deploymentFor("overview", env({ AZURE_OPENAI_DEPLOYMENT_OVERVIEW: "luna", AZURE_OPENAI_DEPLOYMENT: "old" })), "luna");
+  assert.equal(deploymentFor("metrics", env({ AZURE_OPENAI_DEPLOYMENT_METRICS: " terra ", AZURE_OPENAI_DEPLOYMENT: "old" })), "terra");
+  assert.equal(deploymentFor("overview", env({ AZURE_OPENAI_DEPLOYMENT_METRICS: "terra", AZURE_OPENAI_DEPLOYMENT: "old" })), "old");
+  assert.equal(deploymentFor("metrics", env({ AZURE_OPENAI_DEPLOYMENT_METRICS: "  ", AZURE_OPENAI_DEPLOYMENT: "old" })), "old");
+  assert.equal(deploymentFor("metrics", env({ AZURE_OPENAI_DEPLOYMENT_OVERVIEW: "luna" })), null);
+});
+
+test("a task is configured when its own deployment or the fallback is set", () => {
+  const names = ["AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_DEPLOYMENT", "AZURE_OPENAI_DEPLOYMENT_OVERVIEW", "AZURE_OPENAI_DEPLOYMENT_METRICS"];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  try {
+    for (const name of names) delete process.env[name];
+    process.env.AZURE_OPENAI_BASE_URL = "https://example.openai.azure.com/openai/v1";
+    process.env.AZURE_OPENAI_API_KEY = "test-key";
+    process.env.AZURE_OPENAI_DEPLOYMENT_OVERVIEW = "luna";
+    assert.equal(isAzureConfigured(), true);
+    assert.equal(isAzureConfigured("overview"), true);
+    assert.equal(isAzureConfigured("metrics"), false);
+    process.env.AZURE_OPENAI_DEPLOYMENT = "old";
+    assert.equal(isAzureConfigured("metrics"), true);
+    delete process.env.AZURE_OPENAI_API_KEY;
+    assert.equal(isAzureConfigured("overview"), false);
+  } finally {
+    for (const name of names) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
+
+test("a call uses the deployment and timeout it is given, and records the model Azure reports", async () => {
+  process.env.AZURE_OPENAI_DEPLOYMENT = "fallback-deployment";
+  const seen: Array<{ model: string; timeout?: number }> = [];
+  const client: AzureResponsesClient = {
+    responses: {
+      async create(params, options) {
+        seen.push({ model: params.model, timeout: options?.timeout });
+        return { id: "resp_model", model: "gpt-6-luna-2026-11-01", output_text: JSON.stringify({ summary: "ok" }) };
+      },
+    },
+  };
+  const options = {
+    task: "test", promptVersion: "v1", instructions: "Return JSON.", input: {}, schema, maxOutputTokens: 100, client, monitor: fakeMonitor().monitor,
+  };
+  const chosen = await generateStructured({ ...options, deployment: "luna", timeoutMs: 5_000 });
+  const fallback = await generateStructured(options);
+  assert.deepEqual(seen, [{ model: "luna", timeout: 5_000 }, { model: "fallback-deployment", timeout: undefined }]);
+  assert.equal(chosen.call.deployment, "luna");
+  assert.equal(chosen.call.model, "gpt-6-luna-2026-11-01");
+  assert.equal(fallback.call.deployment, "fallback-deployment");
 });
 
 test("parses a successful structured response", async () => {

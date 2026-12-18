@@ -18,6 +18,8 @@ export interface AiUsageEventInput {
   projectId: number | null;
   patentId: number | null;
   deployment: string;
+  /** The model Azure reports for the deployment; null when no response arrived. */
+  model: string | null;
   promptVersion: string;
   reasoningEffort: string | null;
   inputTokens: number;
@@ -109,7 +111,7 @@ export interface AzureResponsesClient {
       tools?: Array<{ type: "web_search"; search_context_size: "low" }>;
       max_tool_calls?: number;
       include?: string[];
-    }): Promise<AzureResponse>;
+    }, options?: { timeout?: number }): Promise<AzureResponse>;
   };
 }
 
@@ -130,6 +132,10 @@ export interface GenerateStructuredOptions<T> {
   firstAttempt?: number;
   /** Zero or unset means the call cannot search. */
   webSearchMaxCalls?: number;
+  /** Azure deployment name. Unset uses AZURE_OPENAI_DEPLOYMENT. */
+  deployment?: string;
+  /** Per-call timeout. Unset uses the client default (AZURE_OPENAI_TIMEOUT_MS). */
+  timeoutMs?: number;
   parseOutput?: (text: string) => T;
 }
 
@@ -159,26 +165,37 @@ async function withConcurrencyLimit<T>(operation: () => Promise<T>): Promise<T> 
   }
 }
 
-export function isAzureConfigured(): boolean {
-  return Boolean(
-    process.env.AZURE_OPENAI_BASE_URL?.trim()
-      && process.env.AZURE_OPENAI_API_KEY?.trim()
-      && process.env.AZURE_OPENAI_DEPLOYMENT?.trim(),
-  );
+export type AiDeploymentTask = "overview" | "metrics";
+
+const TASK_DEPLOYMENT_SETTINGS: Record<AiDeploymentTask, string> = {
+  overview: "AZURE_OPENAI_DEPLOYMENT_OVERVIEW",
+  metrics: "AZURE_OPENAI_DEPLOYMENT_METRICS",
+};
+
+/** The task's own deployment, else AZURE_OPENAI_DEPLOYMENT, else null. Swapping a model is a settings change. */
+export function deploymentFor(task: AiDeploymentTask, env: Record<string, string | undefined> = process.env): string | null {
+  return env[TASK_DEPLOYMENT_SETTINGS[task]]?.trim() || env.AZURE_OPENAI_DEPLOYMENT?.trim() || null;
+}
+
+/** With a task, whether that task can run; without one, whether any task can. */
+export function isAzureConfigured(task?: AiDeploymentTask): boolean {
+  if (!process.env.AZURE_OPENAI_BASE_URL?.trim() || !process.env.AZURE_OPENAI_API_KEY?.trim()) return false;
+  return task ? Boolean(deploymentFor(task)) : Boolean(deploymentFor("overview") || deploymentFor("metrics"));
 }
 
 export function warnIfAzureUnconfigured(): void {
   if (!isAzureConfigured()) {
     logger.warn(
       { code: "AZURE_AI_NOT_CONFIGURED" },
-      "Azure AI is not configured. Set AZURE_OPENAI_BASE_URL, AZURE_OPENAI_API_KEY, and AZURE_OPENAI_DEPLOYMENT to enable it.",
+      "Azure AI is not configured. Set AZURE_OPENAI_BASE_URL, AZURE_OPENAI_API_KEY, and AZURE_OPENAI_DEPLOYMENT (or the per-task AZURE_OPENAI_DEPLOYMENT_OVERVIEW and AZURE_OPENAI_DEPLOYMENT_METRICS) to enable it.",
     );
   }
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
-function azureTimeoutMilliseconds(): number {
+/** The client default and the metrics call's timeout (AZURE_OPENAI_TIMEOUT_MS, default 120 s). */
+export function azureTimeoutMilliseconds(): number {
   const value = Number(process.env.AZURE_OPENAI_TIMEOUT_MS);
   return Number.isFinite(value) && value >= 1_000 ? value : DEFAULT_TIMEOUT_MS;
 }
@@ -329,13 +346,15 @@ export async function generateStructured<T>({
   correction,
   firstAttempt = 1,
   webSearchMaxCalls = 0,
+  deployment: requestedDeployment,
+  timeoutMs,
   parseOutput,
 }: GenerateStructuredOptions<T>): Promise<GenerateStructuredResult<T>> {
   const selectedClient = client ?? createDefaultClient();
   if (!selectedClient) {
     throw new AzureStructuredOutputError("AZURE_NOT_CONFIGURED", "Azure AI is not configured.");
   }
-  const deployment = process.env.AZURE_OPENAI_DEPLOYMENT?.trim();
+  const deployment = requestedDeployment?.trim() || process.env.AZURE_OPENAI_DEPLOYMENT?.trim();
   if (!deployment) {
     throw new AzureStructuredOutputError("AZURE_NOT_CONFIGURED", "Azure AI deployment is not configured.");
   }
@@ -351,6 +370,7 @@ export async function generateStructured<T>({
         projectId: projectId ?? null,
         patentId: patentId ?? null,
         deployment,
+        model: response?.model ?? null,
         promptVersion,
         reasoningEffort: response?.reasoning?.effort ?? requestedEffort,
         ...usage,
@@ -391,7 +411,7 @@ export async function generateStructured<T>({
             max_tool_calls: webSearchMaxCalls,
             include: ["web_search_call.action.sources"],
           } : {}),
-        });
+        }, timeoutMs ? { timeout: timeoutMs } : undefined);
       });
     } catch (error) {
       // Thrown by assertWithinLimits: nothing was sent.

@@ -39,7 +39,7 @@ This plan also moves the AI overview off `gpt-5.4-mini`. Microsoft is no longer 
 2. **Outside material, for the metrics call only:**
    - **Case-law reference pack (static):** short, approved summaries of the leading decisions on abstract ideas, claim definiteness and means-plus-function claims (initially *Alice*, *Mayo*, *Bilski*, *Enfish*, *McRO*, *Berkheimer*, *Nautilus*, *Williamson*). Ethan and Britten maintain it in one file. It's part of the static instructions, so it's cached.
    - **Live web search:** the Azure Responses API `web_search` tool, used to find comparable court decisions and real-world services and products.
-     - **Restricted with `allowed_domains`:** court and case-law sites (e.g., supremecourt.gov, cafc.uscourts.gov, courtlistener.com, law.justia.com), plus general web results for products and services.
+     - **No domain filter.** `allowed_domains` is an allow-list, so it can't cover court sites and general product results together, and product examples need the open web. Instead, the instructions prefer court and case-law sites for decisions (e.g., supremecourt.gov, cafc.uscourts.gov, courtlistener.com, law.justia.com), and validation names a decision only if it's in the reference pack or in a returned court or case-law source.
      - **Capped per patent** by `AI_WEB_SEARCH_MAX_CALLS`.
    - **Data boundary:** search queries leave Azure's compliance boundary and are processed under Microsoft's Web IQ / Bing terms.
      - Only public patent information may go into searches; never attorney notes or client documents.

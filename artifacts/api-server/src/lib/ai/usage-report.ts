@@ -28,11 +28,16 @@ function groupBy(events: UsageReportEvent[], keyOf: (event: UsageReportEvent) =>
 const sum = (events: UsageReportEvent[], valueOf: (event: UsageReportEvent) => number) =>
   events.reduce((total, event) => total + valueOf(event), 0);
 
+/** Prices are listed by model; a deployment name also works, e.g., for calls with no response. */
+function priceFor(event: UsageReportEvent, prices: Record<string, AiPrices>): AiPrices | undefined {
+  return (event.model ? prices[event.model] : undefined) ?? prices[event.deployment];
+}
+
 /** Cached tokens are part of input tokens, and reasoning tokens are part of output tokens. */
 function estimatedDollars(events: UsageReportEvent[], prices: Record<string, AiPrices>): string | null {
   let total = 0;
   for (const event of events) {
-    const price = prices[event.deployment];
+    const price = priceFor(event, prices);
     if (!price) return null;
     total += ((event.inputTokens - event.cachedTokens) * price.inputPerMillion
       + event.cachedTokens * price.cachedInputPerMillion
@@ -58,8 +63,8 @@ function usageCells(events: UsageReportEvent[], prices: Record<string, AiPrices>
 export function buildUsageReports(events: UsageReportEvent[], prices: Record<string, AiPrices>) {
   return {
     "daily-by-task.csv": csv([
-      ["date_utc", "task", "deployment", "calls", ...USAGE_HEADER],
-      ...groupBy(events, (event) => [event.createdAt.toISOString().slice(0, 10), event.task, event.deployment])
+      ["date_utc", "task", "deployment", "model", "calls", ...USAGE_HEADER],
+      ...groupBy(events, (event) => [event.createdAt.toISOString().slice(0, 10), event.task, event.deployment, event.model])
         .map(({ key, events: group }) => [...key, group.length, ...usageCells(group, prices)]),
     ]),
     "per-patent.csv": csv([

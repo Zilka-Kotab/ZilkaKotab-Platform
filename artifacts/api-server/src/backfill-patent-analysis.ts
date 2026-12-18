@@ -4,6 +4,14 @@ import { resolve } from "node:path";
 const localEnvFile = resolve(process.cwd(), "../.env.local");
 if (existsSync(localEnvFile)) process.loadEnvFile(localEnvFile);
 
+const args = process.argv.slice(2).filter((arg) => arg !== "--");
+const unknown = args.filter((arg) => arg !== "--overview-only" && arg !== "--metrics-only");
+if (unknown.length || args.length > 1) {
+  console.error("Usage: backfill:patent-analysis [--overview-only | --metrics-only]");
+  process.exit(1);
+}
+const part = args[0] === "--overview-only" ? "overview" : args[0] === "--metrics-only" ? "metrics" : "all";
+
 async function main() {
   const { and, asc, eq, isNull } = await import("drizzle-orm");
   const {
@@ -17,7 +25,7 @@ async function main() {
   const { createPatentAnalysis } = await import("./lib/ai/patent-analysis-service");
 
   try {
-    if (!isAzureConfigured()) {
+    if (!isAzureConfigured(part === "all" ? undefined : part)) {
       throw new Error("Azure AI is not configured. Set the Azure environment variables before running the backfill.");
     }
 
@@ -35,7 +43,7 @@ async function main() {
     let created = 0;
     let skipped = 0;
     let failed = 0;
-    console.log(`Starting analysis backfill for ${patents.length} non-archived patents.`);
+    console.log(`Starting analysis backfill (${part}) for ${patents.length} non-archived patents.`);
 
     for (const patent of patents) {
       try {
@@ -43,6 +51,7 @@ async function main() {
           patent,
           projectId: patent.projectId,
           createdById: admin.id,
+          part,
         });
         const position = `(${completed + 1}/${patents.length})`;
         if (result.missing.length) {

@@ -39,7 +39,8 @@ import { isAzureConfigured, AzureStructuredOutputError } from "../lib/ai/azure-c
 import { serializeCurrentAnalysis } from "../lib/ai/analysis-state";
 import { AnalysisBusyError } from "../lib/ai/patent-analysis-core";
 import { createPatentAnalysis } from "../lib/ai/patent-analysis-service";
-import { PROMPT_VERSION } from "../lib/ai/tasks/patent-analysis";
+import type { AnalysisPart } from "../lib/ai/patent-analysis-core";
+import { METRICS_PROMPT_VERSION, OVERVIEW_PROMPT_VERSION } from "../lib/ai/tasks/patent-analysis-prompt";
 import { withoutStatusSentences } from "../lib/ai/tasks/overview-validation";
 import { claimVersionSnapshot } from "../lib/ai/tasks/patent-analysis-input";
 import { serializeCitationSummary } from "../lib/forward-citations/collect";
@@ -725,7 +726,8 @@ router.get("/portal/projects/:id/workspace", async (req, res) => {
       selectedProvider: effectiveProjectAiProvider(aiConfig?.selectedProvider, isAzureConfigured()),
       allowedProviders: aiConfig?.allowedProviders ?? (isAzureConfigured() ? ["ZK_MANAGED_AI", "MANUAL"] : ["MANUAL"]),
       connected: isAzureConfigured(),
-      currentOverviewPromptVersion: PROMPT_VERSION,
+      currentOverviewPromptVersion: OVERVIEW_PROMPT_VERSION,
+      currentMetricsPromptVersion: METRICS_PROMPT_VERSION,
     },
     patents: patents.map((patent) => serializePatent(patent, project.publicId, claims.filter((claim) => claim.patentId === patent.id), attorneyNotes.get(patent.id), citationsByPatent.get(patent.id), visibleAnalysisRuns.filter((run) => run.patentId === patent.id))),
     workspaceItems: workspaceItems.map((item) => serializeWorkspaceItem(item, project.publicId)),
@@ -1516,14 +1518,21 @@ router.post("/portal/projects/:id/workspace-items", async (req, res) => {
 });
 
 // "/analyses/overview" is kept as an alias for this release.
-router.post(["/portal/patents/:id/analyses", "/portal/patents/:id/analyses/overview"], async (req, res) => {
+// "/analyses" runs the overview and then the metrics; the UI calls the two parts separately
+// so the overview appears first and each request stays within the time limit.
+const ANALYSIS_ROUTES: Array<[string, AnalysisPart]> = [
+  ["/portal/patents/:id/analyses", "all"],
+  ["/portal/patents/:id/analyses/overview", "overview"],
+  ["/portal/patents/:id/analyses/metrics", "metrics"],
+];
+for (const [path, part] of ANALYSIS_ROUTES) router.post(path, async (req, res) => {
   const patentPublicId = publicIdOf(req.params.id);
   const patent = patentPublicId ? await patentProject(req.portalUser!, patentPublicId) : null;
   if (!patent) return void res.status(404).json({ error: "Patent not found." });
 
   const [project] = await db.select().from(projectsTable).where(eq(projectsTable.id, patent.projectId)).limit(1);
   if (!project) return void res.status(404).json({ error: "Patent project not found." });
-  if (!isAzureConfigured()) {
+  if (!isAzureConfigured(part === "all" ? undefined : part)) {
     return void res.status(409).json({ error: "AI is not enabled for this project. No data was sent." });
   }
 
@@ -1532,6 +1541,7 @@ router.post(["/portal/patents/:id/analyses", "/portal/patents/:id/analyses/overv
       patent,
       projectId: project.id,
       createdById: req.portalUser!.id,
+      part,
     });
     if (missing.length) req.log.warn({ patentId: patent.publicId, missing }, "Some analysis sections failed validation");
     if (missing.length && !created.length) {

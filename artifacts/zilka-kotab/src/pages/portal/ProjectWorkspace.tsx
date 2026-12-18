@@ -46,7 +46,7 @@ import {
   useUpdatePatentAttorneyNotes,
   useUpdatePatentMonitoring,
 } from '@/lib/hooks-portal';
-import type { AssigneePatentMatch, AttorneyNote, CurrentMetric, MonitoredPatent, PatentImportDraft, PatentRecommendation, ProjectWorkspace as ProjectWorkspaceData } from '@/lib/api-portal';
+import type { AnalysisPart, AssigneePatentMatch, AttorneyNote, CurrentMetric, MonitoredPatent, PatentImportDraft, PatentRecommendation, ProjectWorkspace as ProjectWorkspaceData } from '@/lib/api-portal';
 import { getEligibleAssigneePatentNumbers, getSelectedEligibleAssigneePatentNumbers, isAssigneePatentAlreadyAdded } from '@/lib/assignee-search';
 import { citationLabel, citationsInRange, compareCitations } from '@/lib/forward-citations';
 import { analysisRunIsMetric, latestNarrativeRun, matchesMetricFilter, metricInitial, metricTileLabel, needsAnalysis, safeExternalUrl } from '@/lib/patent-metrics';
@@ -89,19 +89,19 @@ const metricDetails: Record<MetricKey, { title: string; purpose: string }> = {
 
 const patentImportBatchSize = 20;
 
-type AnalysisRequest = (variables: { patentId: string }) => Promise<{ missing: string[] }>;
+type AnalysisRequest = (variables: { patentId: string; part: AnalysisPart }) => Promise<{ missing: string[] }>;
 
 // Repeating these would either be refused or pay for the same failure again.
 const nonRetryableAnalysisCodes = new Set(['ANALYSIS_VALIDATION_FAILED', 'ANALYSIS_FAILED', 'AZURE_OUTPUT_BUDGET', 'AZURE_SCHEMA_VIOLATION', 'AI_PAUSED', 'AI_NOT_APPROVED']);
 const IN_PROGRESS_WAIT_MS = 10_000;
 const IN_PROGRESS_CHECKS = 24;
 
-async function requestAnalysisWithRetry(request: AnalysisRequest, patentId: string) {
+async function requestAnalysisWithRetry(request: AnalysisRequest, patentId: string, part: AnalysisPart) {
   let failures = 0;
   let waits = 0;
   for (;;) {
     try {
-      return await request({ patentId });
+      return await request({ patentId, part });
     } catch (error) {
       // Another tab or user started it; asking again returns the saved result once it finishes.
       if (error instanceof PortalApiError && error.code === 'ANALYSIS_IN_PROGRESS' && waits < IN_PROGRESS_CHECKS) {
@@ -639,11 +639,15 @@ export default function ProjectWorkspace() {
   const canManageMonitoring = access?.user?.role === 'ADMIN' || access?.user?.role === 'ATTORNEY';
   const analyzePatent = async (patentId: string) => {
     setAnalyzingPatentId(patentId);
-    try {
-      await requestAnalysisWithRetry(requestAnalysis.mutateAsync, patentId);
-    } catch (error) {
-      // Nothing to show: saved content stays, and missing sections read "Not analyzed".
-      console.warn('Patent analysis was not completed:', error instanceof Error ? error.message : error);
+    // The overview first, so it appears while the slower metrics call runs. A part that is
+    // already current returns at once without an AI call, and a failed overview never blocks the metrics.
+    for (const part of ['overview', 'metrics'] as const) {
+      try {
+        await requestAnalysisWithRetry(requestAnalysis.mutateAsync, patentId, part);
+      } catch (error) {
+        // Nothing to show: saved content stays, and missing sections read "Not analyzed".
+        console.warn(`Patent ${part} analysis was not completed:`, error instanceof Error ? error.message : error);
+      }
     }
     setAnalyzingPatentId(null);
   };
@@ -669,7 +673,7 @@ export default function ProjectWorkspace() {
       .filter((patent) => needsAnalysis(patent.analysis))
       .map((patent) => ({
         patent,
-        key: `${patent.publicId}:${data.aiConfig.currentOverviewPromptVersion}:${JSON.stringify(currentClaimVersionSnapshot(patent))}`,
+        key: `${patent.publicId}:${data.aiConfig.currentOverviewPromptVersion}:${data.aiConfig.currentMetricsPromptVersion}:${JSON.stringify(currentClaimVersionSnapshot(patent))}`,
       }))
       .filter(({ key }) => !automaticOverviewRequests.current.has(key));
     for (const { key, patent } of pending) {

@@ -343,6 +343,8 @@ export const aiUsageEventsTable = pgTable(
     projectId: integer("project_id").references(() => projectsTable.id, { onDelete: "set null" }),
     patentId: integer("patent_id").references(() => monitoredPatentsTable.id, { onDelete: "set null" }),
     deployment: text("deployment").notNull(),
+    // As reported by Azure; null when no response arrived (e.g., a timeout).
+    model: text("model"),
     promptVersion: varchar("prompt_version", { length: 80 }).notNull(),
     // Null when no effort was sent and the deployment's default applied.
     reasoningEffort: varchar("reasoning_effort", { length: 20 }),

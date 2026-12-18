@@ -151,8 +151,8 @@ export const useCitingPatents = (patentId: string, retrievedAt: string | undefin
 export function useRequestPatentAnalysis(projectId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ patentId }: { patentId: string }) =>
-      api.requestPatentAnalysis(patentId),
+    mutationFn: ({ patentId, part }: { patentId: string; part: api.AnalysisPart }) =>
+      api.requestPatentAnalysis(patentId, part),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: portalKeys.projectWorkspace(projectId) });
       queryClient.invalidateQueries({ queryKey: portalKeys.projectWorkspace(projectId, true) });
