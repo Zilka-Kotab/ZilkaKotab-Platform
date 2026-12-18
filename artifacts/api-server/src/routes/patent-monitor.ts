@@ -15,6 +15,7 @@ import {
   monitoredPatentsTable,
   patentImportDraftsTable,
   patentClaimsTable,
+  patentForwardCitationsTable,
   projectAiConfigsTable,
   projectsTable,
   projectUsersTable,
@@ -31,12 +32,17 @@ import { requireAdmin, requirePortalAccess } from "../middlewares/portalAccess";
 import { projectRelations, serializeClient, serializeProject, serializeTool } from "../lib/portal-resources";
 import { logger } from "../lib/logger";
 import { normalizePatentNumbers, normalizePatentStatus, retrievePatent, searchPatentsByAssignee, UsptoImportError, type PatentImportPayload } from "../lib/uspto";
-import { clientCanViewAnalysisRun, effectiveProjectAiProvider, manualAnalysisRunErrorStatus } from "../lib/patent-monitor-security";
+import { clientCanViewAnalysisRun, effectiveProjectAiProvider, manualAnalysisAllowed, manualAnalysisRunErrorStatus } from "../lib/patent-monitor-security";
 
 import { planClaimRefresh } from "../lib/patent-claim-refresh";
 import { isAzureConfigured, AzureStructuredOutputError } from "../lib/ai/azure-client";
-import { createPatentOverview } from "../lib/ai/patent-overview-service";
-import { PROMPT_VERSION } from "../lib/ai/tasks/patent-overview";
+import { serializeCurrentAnalysis } from "../lib/ai/analysis-state";
+import { AnalysisBusyError } from "../lib/ai/patent-analysis-core";
+import { createPatentAnalysis } from "../lib/ai/patent-analysis-service";
+import { PROMPT_VERSION } from "../lib/ai/tasks/patent-analysis";
+import { withoutStatusSentences } from "../lib/ai/tasks/overview-validation";
+import { claimVersionSnapshot } from "../lib/ai/tasks/patent-analysis-input";
+import { serializeCitationSummary } from "../lib/forward-citations/collect";
 import { getNextMaintenanceFee } from "../lib/patent-maintenance";
 
 const router = Router();
@@ -318,6 +324,8 @@ function serializePatent(
   projectPublicId: string,
   claims: typeof patentClaimsTable.$inferSelect[],
   attorneyNote?: AttorneyNoteView,
+  forwardCitations?: typeof patentForwardCitationsTable.$inferSelect,
+  runs?: typeof analysisRunsTable.$inferSelect[],
 ) {
   const patentStatus = normalizePatentStatus(
     patent.issueDate,
@@ -354,6 +362,12 @@ function serializePatent(
     archivedAt: patent.archivedAt,
     lastAnalyzedAt: patent.lastAnalyzedAt,
     attorneyNotes: attorneyNote ? serializeAttorneyNote(attorneyNote) : undefined,
+    forwardCitations: serializeCitationSummary(forwardCitations),
+    analysis: runs ? serializeCurrentAnalysis(
+      runs,
+      claimVersionSnapshot(claims),
+      latestClaims(claims).some((claim) => claim.claimType === "INDEPENDENT" && claim.selectedForMonitoring),
+    ) : undefined,
     createdAt: patent.createdAt,
     claims: latestClaims(claims).map((claim) => serializeClaim(claim, patent.publicId)),
   };
@@ -418,7 +432,7 @@ function serializeRun(
     analysisType: run.analysisType,
     triage: run.triage,
     reviewStatus: run.reviewStatus,
-    summary: run.summary,
+    summary: run.analysisType === "OVERVIEW" ? withoutStatusSentences(run.summary) : run.summary,
     promptVersion: run.analysisType === "OVERVIEW"
       ? (run.providerProvenance as Record<string, unknown>).promptVersion ?? null
       : undefined,
@@ -670,6 +684,10 @@ router.get("/portal/projects/:id/workspace", async (req, res) => {
   const claims = patents.length
     ? await db.select().from(patentClaimsTable).where(inArray(patentClaimsTable.patentId, patents.map((item) => item.id))).orderBy(asc(patentClaimsTable.claimNumber), desc(patentClaimsTable.version))
     : [];
+  const citationRows = patents.length
+    ? await db.select().from(patentForwardCitationsTable).where(inArray(patentForwardCitationsTable.patentId, patents.map((item) => item.id)))
+    : [];
+  const citationsByPatent = new Map(citationRows.map((row) => [row.patentId, row]));
   const itemFilter = req.portalUser!.role === "CLIENT"
     ? and(eq(projectWorkspaceItemsTable.projectId, projectId), ne(projectWorkspaceItemsTable.classification, "ATTORNEY_WORK_PRODUCT"))
     : eq(projectWorkspaceItemsTable.projectId, projectId);
@@ -709,7 +727,7 @@ router.get("/portal/projects/:id/workspace", async (req, res) => {
       connected: isAzureConfigured(),
       currentOverviewPromptVersion: PROMPT_VERSION,
     },
-    patents: patents.map((patent) => serializePatent(patent, project.publicId, claims.filter((claim) => claim.patentId === patent.id), attorneyNotes.get(patent.id))),
+    patents: patents.map((patent) => serializePatent(patent, project.publicId, claims.filter((claim) => claim.patentId === patent.id), attorneyNotes.get(patent.id), citationsByPatent.get(patent.id), visibleAnalysisRuns.filter((run) => run.patentId === patent.id))),
     workspaceItems: workspaceItems.map((item) => serializeWorkspaceItem(item, project.publicId)),
     analysisRuns: visibleAnalysisRuns.map((run) => serializeRun(run, project.publicId, patentsById, claimsById, visibleReviews.filter((review) => review.analysisRunId === run.id))),
   });
@@ -724,6 +742,8 @@ router.get("/portal/patents/:id", async (req, res) => {
   const claims = await db.select().from(patentClaimsTable)
     .where(eq(patentClaimsTable.patentId, patent.id))
     .orderBy(asc(patentClaimsTable.claimNumber), desc(patentClaimsTable.version));
+  const [citations] = await db.select().from(patentForwardCitationsTable)
+    .where(eq(patentForwardCitationsTable.patentId, patent.id)).limit(1);
   const runs = await db.select().from(analysisRunsTable)
     .where(and(eq(analysisRunsTable.projectId, project.id), eq(analysisRunsTable.patentId, patent.id)))
     .orderBy(desc(analysisRunsTable.createdAt));
@@ -751,7 +771,8 @@ router.get("/portal/patents/:id", async (req, res) => {
     : await loadAttorneyNotes([patent.id]);
   const { client, tool } = await projectRelations(project);
   res.json({
-    patent: serializePatent(patent, project.publicId, claims, attorneyNotes.get(patent.id)),
+    patent: serializePatent(patent, project.publicId, claims, attorneyNotes.get(patent.id), citations, visibleRuns),
+    citingPatents: citations?.citingPatents ?? [],
     project: await serializeProject(project),
     client: serializeClient(client),
     tool: serializeTool(tool),
@@ -1494,7 +1515,8 @@ router.post("/portal/projects/:id/workspace-items", async (req, res) => {
   res.status(201).json({ item: serializeWorkspaceItem(item, project.publicId) });
 });
 
-router.post("/portal/patents/:id/analyses/overview", async (req, res) => {
+// "/analyses/overview" is kept as an alias for this release.
+router.post(["/portal/patents/:id/analyses", "/portal/patents/:id/analyses/overview"], async (req, res) => {
   const patentPublicId = publicIdOf(req.params.id);
   const patent = patentPublicId ? await patentProject(req.portalUser!, patentPublicId) : null;
   if (!patent) return void res.status(404).json({ error: "Patent not found." });
@@ -1502,52 +1524,45 @@ router.post("/portal/patents/:id/analyses/overview", async (req, res) => {
   const [project] = await db.select().from(projectsTable).where(eq(projectsTable.id, patent.projectId)).limit(1);
   if (!project) return void res.status(404).json({ error: "Patent project not found." });
   if (!isAzureConfigured()) {
-    return void res.status(409).json({
-      error: "AI is not enabled for this project. No data was sent.",
-    });
+    return void res.status(409).json({ error: "AI is not enabled for this project. No data was sent." });
   }
 
   try {
-    const { run, claims, created } = await createPatentOverview({
+    const { runs, created, missing } = await createPatentAnalysis({
       patent,
       projectId: project.id,
       createdById: req.portalUser!.id,
     });
+    if (missing.length) req.log.warn({ patentId: patent.publicId, missing }, "Some analysis sections failed validation");
+    if (missing.length && !created.length) {
+      return void res.status(502).json({
+        error: "The AI analysis did not meet the required format. Nothing was saved.",
+        code: "ANALYSIS_VALIDATION_FAILED",
+      });
+    }
     const patentsById = new Map([[patent.id, patent.publicId]]);
-    const claimsById = new Map(claims.map((claim) => [claim.id, claim.publicId]));
-    res.status(created ? 201 : 200).json({
-      run: serializeRun(run, project.publicId, patentsById, claimsById, []),
+    const serialized = Object.values(runs).map((run) => serializeRun(run, project.publicId, patentsById, new Map(), []));
+    res.status(created.length ? 201 : 200).json({
+      runs: serialized,
+      run: serialized.find((run) => run.analysisType === "OVERVIEW"),
+      missing,
     });
   } catch (error) {
+    if (error instanceof AnalysisBusyError) {
+      return void res.status(409).json({ error: error.message, code: "ANALYSIS_IN_PROGRESS" });
+    }
     if (error instanceof AzureStructuredOutputError) {
-      if (error.code === "AZURE_NOT_CONFIGURED" || error.code === "AZURE_RATE_LIMITED") {
-        return void res.status(error.code === "AZURE_NOT_CONFIGURED" ? 409 : 503).json({
-          error: error.code === "AZURE_NOT_CONFIGURED"
-            ? "AI is not enabled for this project. No data was sent."
-            : "Azure AI is temporarily busy. Please try again shortly.",
-          code: error.code,
-        });
-      }
-      return void res.status(502).json({
-        error: "The AI overview could not be generated. Nothing was saved.",
-        code: error.code,
-      });
+      const known: Partial<Record<typeof error.code, [number, string]>> = {
+        AI_NOT_APPROVED: [503, "AI analysis is waiting for approval of the case-law reference pack."],
+        AI_PAUSED: [503, "AI temporarily paused."],
+        AZURE_NOT_CONFIGURED: [409, "AI is not enabled for this project. No data was sent."],
+        AZURE_RATE_LIMITED: [503, "Azure AI is temporarily busy. Please try again shortly."],
+      };
+      const [status, message] = known[error.code] ?? [502, "The AI analysis could not be generated. Nothing was saved."];
+      return void res.status(status).json({ error: message, code: error.code });
     }
-    if (error instanceof Error && error.message.startsWith("Patent overview")) {
-      req.log.warn({
-        code: "OVERVIEW_VALIDATION_FAILED",
-        patentId: patent.publicId,
-        reason: error.message,
-      }, "Patent overview output failed validation");
-      return void res.status(502).json({
-        error: "The AI overview did not meet the required format. Nothing was saved.",
-        code: "OVERVIEW_VALIDATION_FAILED",
-      });
-    }
-    req.log.error({ err: error, route: "patent_overview", patentId: patent.publicId }, "Patent overview generation failed");
-    res.status(502).json({
-      error: "The AI overview could not be generated. Nothing was saved.",
-    });
+    req.log.error({ err: error, route: "patent_analysis", patentId: patent.publicId }, "Patent analysis failed");
+    res.status(502).json({ error: "The AI analysis could not be completed.", code: "ANALYSIS_FAILED" });
   }
 });
 
@@ -1559,8 +1574,7 @@ router.post("/portal/projects/:id/analysis-runs", async (req, res) => {
   if (runErrorStatus) return void res.status(runErrorStatus).json({ error: "Clients cannot create analysis runs." });
   const projectId = project.id;
   const [config] = await db.select().from(projectAiConfigsTable).where(eq(projectAiConfigsTable.projectId, projectId)).limit(1);
-  const selectedProvider = effectiveProjectAiProvider(config?.selectedProvider, isAzureConfigured());
-  if (selectedProvider !== "MANUAL") {
+  if (!manualAnalysisAllowed(config?.selectedProvider)) {
     return void res.status(409).json({ error: "The selected external processing environment is not connected. No data was transferred." });
   }
   const nextTriage = triage(req.body?.triage);

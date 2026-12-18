@@ -56,3 +56,6 @@ Thumbs.db
 
 # Replit uploads (kept outside git)
 /attached_assets/
+
+# Local AI usage reports
+/reports/

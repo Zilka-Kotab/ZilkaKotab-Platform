@@ -149,6 +149,34 @@ export interface AttorneyNote {
   history: AttorneyNoteHistoryEntry[];
 }
 
+export interface ForwardCitationSummary {
+  count: number;
+  topAssignees: Array<{ assignee: string; count: number }>;
+  dataThrough: string;
+  retrievedAt: string;
+}
+
+export interface CitingPatent {
+  patentNumber: string;
+  title: string | null;
+  grantDate: string | null;
+  assignee: string | null;
+}
+
+export interface CurrentMetric {
+  level: AnalysisTriage;
+  rationale: string;
+  drivers: Array<{ claimNumber: string; quote: string; note: string }>;
+  sources: Array<{ title: string; url: string }>;
+  createdAt: string;
+}
+
+export interface CurrentAnalysis {
+  overview: { summary: string; createdAt: string } | null;
+  metrics: Record<'detectability' | 'infringement' | 'validity' | 'claimScope', CurrentMetric | null>;
+  missing: string[];
+}
+
 export interface MonitoredPatent {
   publicId: string;
   projectId: string;
@@ -176,6 +204,8 @@ export interface MonitoredPatent {
   archivedAt?: string | null;
   lastAnalyzedAt?: string | null;
   attorneyNotes?: AttorneyNote | null;
+  forwardCitations?: ForwardCitationSummary | null;
+  analysis?: CurrentAnalysis;
   claims: PatentClaim[];
   createdAt: string;
 }
@@ -262,7 +292,7 @@ export interface AnalysisRun {
   promptVersion?: string | null;
   inputProvenance: Record<string, unknown>;
   limitationAnalysis: unknown[];
-  evidence: unknown[];
+  evidence: unknown;
   createdAt: string;
   reviews: AnalysisReview[];
 }
@@ -371,8 +401,10 @@ export const createWorkspaceItem = (projectId: string, data: Pick<WorkspaceItem,
   fetchPortal<{ item: WorkspaceItem }>(`/projects/${projectId}/workspace-items`, { method: 'POST', body: JSON.stringify(data) });
 export const createManualAnalysis = (projectId: string, data: { summary: string; triage: AnalysisTriage; patentId?: string; claimId?: string }) =>
   fetchPortal<{ run: AnalysisRun }>(`/projects/${projectId}/analysis-runs`, { method: 'POST', body: JSON.stringify(data) });
-export const requestOverview = (patentId: string) =>
-  fetchPortal<{ run: AnalysisRun }>(`/patents/${patentId}/analyses/overview`, {
+export const getCitingPatents = (patentId: string) =>
+  fetchPortal<{ citingPatents: CitingPatent[] }>(`/patents/${patentId}`);
+export const requestPatentAnalysis = (patentId: string) =>
+  fetchPortal<{ runs: AnalysisRun[]; missing: string[] }>(`/patents/${patentId}/analyses`, {
     method: 'POST',
     body: JSON.stringify({}),
   });

@@ -334,6 +334,59 @@ export const analysisReviewsTable = pgTable(
   ],
 );
 
+export const aiUsageEventsTable = pgTable(
+  "ai_usage_events",
+  {
+    id: serial("id").primaryKey(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    task: varchar("task", { length: 80 }).notNull(),
+    projectId: integer("project_id").references(() => projectsTable.id, { onDelete: "set null" }),
+    patentId: integer("patent_id").references(() => monitoredPatentsTable.id, { onDelete: "set null" }),
+    deployment: text("deployment").notNull(),
+    promptVersion: varchar("prompt_version", { length: 80 }).notNull(),
+    // Null when no effort was sent and the deployment's default applied.
+    reasoningEffort: varchar("reasoning_effort", { length: 20 }),
+    inputTokens: integer("input_tokens").notNull().default(0),
+    cachedTokens: integer("cached_tokens").notNull().default(0),
+    outputTokens: integer("output_tokens").notNull().default(0),
+    reasoningTokens: integer("reasoning_tokens").notNull().default(0),
+    maxOutputTokens: integer("max_output_tokens").notNull(),
+    webSearchRequests: integer("web_search_requests").notNull().default(0),
+    attempt: integer("attempt").notNull().default(1),
+    durationMs: integer("duration_ms").notNull(),
+    // SAVED, REJECTED, BUDGET_CUTOFF or ERROR. Never contains prompt, claim or generated text.
+    outcome: varchar("outcome", { length: 40 }).notNull(),
+    outcomeReason: text("outcome_reason"),
+    responseId: text("response_id"),
+  },
+  (table) => [
+    index("ai_usage_events_created_idx").on(table.createdAt),
+    index("ai_usage_events_task_created_idx").on(table.task, table.createdAt),
+  ],
+);
+
+export const patentForwardCitationsTable = pgTable(
+  "patent_forward_citations",
+  {
+    id: serial("id").primaryKey(),
+    patentId: integer("patent_id").notNull().references(() => monitoredPatentsTable.id, { onDelete: "cascade" }),
+    // Distinct later U.S. patents citing this one. Zero means checked and none found.
+    citationCount: integer("citation_count").notNull(),
+    // [{ patentNumber, title, grantDate, assignee }], newest first.
+    citingPatents: jsonb("citing_patents").notNull().default(sql`'[]'::jsonb`),
+    // [{ assignee, count }], most frequent first.
+    topAssignees: jsonb("top_assignees").notNull().default(sql`'[]'::jsonb`),
+    source: varchar("source", { length: 120 }).notNull(),
+    // Last grant date covered by the source, which lags the retrieval date.
+    dataThrough: date("data_through", { mode: "string" }).notNull(),
+    sourceReleasedAt: text("source_released_at").notNull(),
+    retrievedAt: timestamp("retrieved_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("patent_forward_citations_patent_unique").on(table.patentId),
+  ],
+);
+
 export const insertProjectAiConfigSchema = createInsertSchema(projectAiConfigsTable);
 export const insertMonitoredPatentSchema = createInsertSchema(monitoredPatentsTable);
 export const insertPatentAttorneyNoteSchema = createInsertSchema(patentAttorneyNotesTable);
@@ -349,6 +402,8 @@ export const insertAnalysisReviewSchema = createInsertSchema(analysisReviewsTabl
 export type AiProcessingProvider = typeof projectAiConfigsTable.$inferSelect.selectedProvider;
 export type DataClassification = typeof projectWorkspaceItemsTable.$inferSelect.classification;
 export type PatentRecommendation = typeof patentRecommendationEnum.enumValues[number];
+export type AiUsageEvent = typeof aiUsageEventsTable.$inferSelect;
+export type PatentForwardCitations = typeof patentForwardCitationsTable.$inferSelect;
 export type AnalysisRun = typeof analysisRunsTable.$inferSelect;
 export type PatentAttorneyNote = typeof patentAttorneyNotesTable.$inferSelect;
 export type PatentAttorneyNoteHistory = typeof patentAttorneyNoteHistoryTable.$inferSelect;

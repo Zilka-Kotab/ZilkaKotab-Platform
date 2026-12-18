@@ -142,11 +142,17 @@ export const useCreateWorkspaceItem = (projectId: string) =>
   useWorkspaceMutation(projectId, (data: Parameters<typeof api.createWorkspaceItem>[1]) => api.createWorkspaceItem(projectId, data));
 export const useCreateManualAnalysis = (projectId: string) =>
   useWorkspaceMutation(projectId, (data: Parameters<typeof api.createManualAnalysis>[1]) => api.createManualAnalysis(projectId, data));
-export function useRequestPatentOverview(projectId: string) {
+export const useCitingPatents = (patentId: string, retrievedAt: string | undefined) =>
+  useQuery({
+    queryKey: [...portalKeys.all, 'citing-patents', patentId, retrievedAt],
+    queryFn: () => api.getCitingPatents(patentId),
+    enabled: Boolean(retrievedAt),
+  });
+export function useRequestPatentAnalysis(projectId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ patentId }: { patentId: string }) =>
-      api.requestOverview(patentId),
+      api.requestPatentAnalysis(patentId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: portalKeys.projectWorkspace(projectId) });
       queryClient.invalidateQueries({ queryKey: portalKeys.projectWorkspace(projectId, true) });

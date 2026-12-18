@@ -62,8 +62,8 @@ export const aiProcessingProviders: Record<AiProcessingProvider, AIProcessingPro
     connected: isAzureConfigured(),
     async process(input: AnalysisInput): Promise<AnalysisOutput> {
       if (!isAzureConfigured()) throw new Error("ZK_MANAGED_AI processing is not configured.");
-      if (!input.patentId) throw new Error("Patent ID is required for a patent overview.");
-      throw new Error("Use the patent-overview route task directly.");
+      if (!input.patentId) throw new Error("Patent ID is required for a patent analysis.");
+      throw new Error("Use the patent-analysis route task directly.");
     },
   },
   MANUAL: new UnconfiguredProvider("MANUAL"),

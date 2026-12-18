@@ -13,7 +13,8 @@ async function main() {
     portalUsersTable,
   } = await import("@workspace/db");
   const { isAzureConfigured, AzureStructuredOutputError } = await import("./lib/ai/azure-client");
-  const { createPatentOverview } = await import("./lib/ai/patent-overview-service");
+  const { AnalysisBusyError } = await import("./lib/ai/patent-analysis-core");
+  const { createPatentAnalysis } = await import("./lib/ai/patent-analysis-service");
 
   try {
     if (!isAzureConfigured()) {
@@ -25,7 +26,7 @@ async function main() {
       eq(portalUsersTable.active, true),
       eq(portalUsersTable.status, "ACTIVE"),
     )).orderBy(asc(portalUsersTable.id)).limit(1);
-    if (!admin) throw new Error("No active ADMIN user exists to attribute backfilled overview runs.");
+    if (!admin) throw new Error("No active ADMIN user exists to attribute backfilled analysis runs.");
 
     const patents = await db.select().from(monitoredPatentsTable)
       .where(isNull(monitoredPatentsTable.archivedAt))
@@ -34,41 +35,44 @@ async function main() {
     let created = 0;
     let skipped = 0;
     let failed = 0;
-    console.log(`Starting overview backfill for ${patents.length} non-archived patents.`);
+    console.log(`Starting analysis backfill for ${patents.length} non-archived patents.`);
 
     for (const patent of patents) {
       try {
-        const result = await createPatentOverview({
+        const result = await createPatentAnalysis({
           patent,
           projectId: patent.projectId,
           createdById: admin.id,
         });
-        if (result.created) {
+        const position = `(${completed + 1}/${patents.length})`;
+        if (result.missing.length) {
+          failed += 1;
+          console.error(`Incomplete: patent ${patent.patentNumber} ${position}: saved ${result.created.join(", ") || "nothing"}; not analyzed: ${result.missing.join(", ")}.`);
+        } else if (result.created.length) {
           created += 1;
-          console.log(`Created overview for patent ${patent.patentNumber} (${completed + 1}/${patents.length}).`);
+          console.log(`Analyzed patent ${patent.patentNumber} ${position}: ${result.created.join(", ")}.`);
         } else {
           skipped += 1;
-          console.log(`Already current: patent ${patent.patentNumber} (${completed + 1}/${patents.length}).`);
+          console.log(`Already current: patent ${patent.patentNumber} ${position}.`);
         }
       } catch (error) {
         failed += 1;
-        const code = error instanceof AzureStructuredOutputError
+        if (error instanceof AzureStructuredOutputError && (error.code === "AI_PAUSED" || error.code === "AI_NOT_APPROVED")) {
+          console.error(`Stopped at patent ${patent.patentNumber}: ${error.message} Rerun later to continue.`);
+          break;
+        }
+        const reason = error instanceof AzureStructuredOutputError
           ? error.code
-          : error instanceof Error && error.message.startsWith("Patent overview")
-            ? "OVERVIEW_VALIDATION_FAILED"
-            : "OVERVIEW_FAILED";
-        const detail = code === "OVERVIEW_VALIDATION_FAILED" && error instanceof Error
-          ? `: ${error.message}`
-          : error instanceof Error
-            ? `: ${error.name}${error && typeof error === "object" && "code" in error ? `/${String((error as { code: unknown }).code)}` : ""}${error.stack?.split("\n")[1] ? ` ${error.stack.split("\n")[1].trim()}` : ""}`
-            : "";
-        console.error(`Failed patent ${patent.patentNumber} (${code}${detail}).`);
+          : error instanceof AnalysisBusyError
+            ? "ANALYSIS_IN_PROGRESS"
+            : error instanceof Error ? error.name : "UNKNOWN";
+        console.error(`Failed patent ${patent.patentNumber} (${reason}).`);
       } finally {
         completed += 1;
       }
     }
 
-    console.log(`Overview backfill finished: ${created} created, ${skipped} skipped, ${failed} failed.`);
+    console.log(`Analysis backfill finished: ${created} created, ${skipped} skipped, ${failed} failed.`);
     if (failed > 0) process.exitCode = 1;
   } finally {
     await pool.end();
@@ -76,7 +80,7 @@ async function main() {
 }
 
 main().catch((error: unknown) => {
-  const message = error instanceof Error ? error.message : "Overview backfill failed.";
+  const message = error instanceof Error ? error.message : "Analysis backfill failed.";
   console.error(message);
   process.exitCode = 1;
 });

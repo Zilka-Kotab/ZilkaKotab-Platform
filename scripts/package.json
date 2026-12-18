@@ -5,7 +5,11 @@
   "type": "module",
   "scripts": {
     "hello": "tsx ./src/hello.ts",
-    "backfill:patent-overviews": "tsx ../artifacts/api-server/src/backfill-patent-overviews.ts",
+    "backfill:patent-analysis": "tsx ../artifacts/api-server/src/backfill-patent-analysis.ts",
+    "backfill:patent-overviews": "tsx ../artifacts/api-server/src/backfill-patent-analysis.ts",
+    "sync:case-law": "tsx ./src/sync-case-law-pack.ts",
+    "backfill:forward-citations": "tsx ../artifacts/api-server/src/backfill-forward-citations.ts",
+    "report:ai-usage": "tsx ../artifacts/api-server/src/report-ai-usage.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {

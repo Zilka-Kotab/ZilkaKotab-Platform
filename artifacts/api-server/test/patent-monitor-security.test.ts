@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   clientCanViewAnalysisRun,
   effectiveProjectAiProvider,
+  manualAnalysisAllowed,
   manualAnalysisRunErrorStatus,
 } from "../src/lib/patent-monitor-security";
 
@@ -72,4 +73,11 @@ test("clients can see overviews immediately regardless of review status", () => 
       [],
     ), true);
   }
+});
+
+test("a project without a saved provider accepts manual analysis even when Azure is configured", () => {
+  assert.equal(manualAnalysisAllowed(undefined), true);
+  assert.equal(manualAnalysisAllowed("MANUAL"), true);
+  assert.equal(manualAnalysisAllowed("ZK_MANAGED_AI"), false);
+  assert.equal(manualAnalysisAllowed("CLIENT_MICROSOFT"), false);
 });

@@ -34,10 +34,11 @@ import {
   useCommitPatentImport,
   useBulkDeletePatents,
   useBulkUpdatePatents,
+  useCitingPatents,
   useCreatePatent,
   usePortalAccess,
   usePreviewPatentImport,
-  useRequestPatentOverview,
+  useRequestPatentAnalysis,
   useSearchPatentsByAssignee,
   useProjectWorkspace,
   useRefreshPatent,
@@ -45,8 +46,10 @@ import {
   useUpdatePatentAttorneyNotes,
   useUpdatePatentMonitoring,
 } from '@/lib/hooks-portal';
-import type { AssigneePatentMatch, AttorneyNote, MonitoredPatent, PatentImportDraft, PatentRecommendation, ProjectWorkspace as ProjectWorkspaceData } from '@/lib/api-portal';
+import type { AssigneePatentMatch, AttorneyNote, CurrentMetric, MonitoredPatent, PatentImportDraft, PatentRecommendation, ProjectWorkspace as ProjectWorkspaceData } from '@/lib/api-portal';
 import { getEligibleAssigneePatentNumbers, getSelectedEligibleAssigneePatentNumbers, isAssigneePatentAlreadyAdded } from '@/lib/assignee-search';
+import { citationLabel, citationsInRange, compareCitations } from '@/lib/forward-citations';
+import { analysisRunIsMetric, latestNarrativeRun, matchesMetricFilter, metricInitial, metricTileLabel, needsAnalysis, safeExternalUrl } from '@/lib/patent-metrics';
 import { formatPatentDate } from '@/lib/patent-date-format';
 
 const providerLabels = {
@@ -77,38 +80,44 @@ const maintenanceMilestones = [
 ] as const;
 
 const metricDetails: Record<MetricKey, { title: string; purpose: string }> = {
-  claimScope: { title: 'Claim scope', purpose: 'How clearly the selected claims can be evaluated against observable products, services, or technical documentation.' },
-  detectability: { title: 'Detectability', purpose: 'How likely potential use of the claimed features is to be found in public product or technical evidence.' },
-  validity: { title: 'Validity', purpose: 'Potential prior-art or prosecution-history issues that may affect patent strength. This is a research indicator, not a legal conclusion.' },
-  infringement: { title: 'Infringement', purpose: 'Evidence that a product or service may practice one or more claim limitations. A potential match is a research lead, not a legal conclusion.' },
+  claimScope: { title: 'Claim scope', purpose: 'How clearly the selected claims can be compared against real-world services and against how courts have treated similar claims. High: concrete and specific. Medium: a mix. Low: generic or result-oriented.' },
+  detectability: { title: 'Detectability', purpose: 'Whether practicing the claimed features could be confirmed from public product use or documentation. High: essentially all features are observable from use. Medium: a mix. Low: the core features are hidden.' },
+  validity: { title: 'Validity', purpose: 'Risks visible in the claim language under 35 U.S.C. §§ 101 and 112. No prior-art analysis is performed. High: few apparent risks. Medium: some. Low: significant risks.' },
+  infringement: { title: 'Likelihood of Infringement', purpose: 'How likely it is that known market participants practice the claims, and who the potential licensees are. Companies and products named are leads to confirm, not findings. High: matches common functionality of major market participants. Medium: a niche or partial fit. Low: unusual features or a narrow fit.' },
   citations: { title: 'Forward Citations', purpose: 'Later patents that cite this patent. Forward citations provide context and do not establish validity or infringement.' },
 };
 
-const emptyMetric: MetricLevel = 'NOT_ANALYZED';
 const patentImportBatchSize = 20;
 
-type OverviewRequest = (variables: { patentId: string }) => Promise<unknown>;
+type AnalysisRequest = (variables: { patentId: string }) => Promise<{ missing: string[] }>;
 
-async function requestOverviewWithRetry(request: OverviewRequest, patentId: string) {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+// Repeating these would either be refused or pay for the same failure again.
+const nonRetryableAnalysisCodes = new Set(['ANALYSIS_VALIDATION_FAILED', 'ANALYSIS_FAILED', 'AZURE_OUTPUT_BUDGET', 'AZURE_SCHEMA_VIOLATION', 'AI_PAUSED', 'AI_NOT_APPROVED']);
+const IN_PROGRESS_WAIT_MS = 10_000;
+const IN_PROGRESS_CHECKS = 24;
+
+async function requestAnalysisWithRetry(request: AnalysisRequest, patentId: string) {
+  let failures = 0;
+  let waits = 0;
+  for (;;) {
     try {
       return await request({ patentId });
     } catch (error) {
+      // Another tab or user started it; asking again returns the saved result once it finishes.
+      if (error instanceof PortalApiError && error.code === 'ANALYSIS_IN_PROGRESS' && waits < IN_PROGRESS_CHECKS) {
+        waits += 1;
+        await new Promise((resolve) => setTimeout(resolve, IN_PROGRESS_WAIT_MS));
+        continue;
+      }
       const retryable = error instanceof TypeError
         || (error instanceof PortalApiError
-          && error.code !== 'OVERVIEW_VALIDATION_FAILED'
+          && !nonRetryableAnalysisCodes.has(error.code ?? '')
           && [429, 500, 502, 503, 504].includes(error.status));
-      if (!retryable || attempt === 1) throw error;
+      failures += 1;
+      if (!retryable || failures > 1) throw error;
       await new Promise((resolve) => setTimeout(resolve, 750));
     }
   }
-  throw new Error('Overview request failed.');
-}
-
-function overviewRequestErrorMessage(error: unknown) {
-  return error instanceof PortalApiError
-    ? error.message
-    : 'The overview service could not be reached. Please try again on the next view.';
 }
 
 function currentClaimVersionSnapshot(patent: MonitoredPatent) {
@@ -120,46 +129,6 @@ function currentClaimVersionSnapshot(patent: MonitoredPatent) {
       selectedForMonitoring: claim.selectedForMonitoring,
     }))
     .sort((a, b) => a.claimNumber.localeCompare(b.claimNumber) || a.claimId.localeCompare(b.claimId));
-}
-
-function overviewMatchesCurrentState(
-  run: ProjectWorkspaceData['analysisRuns'][number],
-  patent: MonitoredPatent,
-  currentPromptVersion: string | undefined,
-) {
-  if (!currentPromptVersion || run.promptVersion !== currentPromptVersion) return false;
-  const provenance = run.inputProvenance as { currentClaimVersions?: unknown };
-  if (!Array.isArray(provenance.currentClaimVersions)) return false;
-  const normalize = (entries: unknown[]) => {
-    const snapshot: Array<{
-      claimId: string;
-      claimNumber: string;
-      version: number;
-      selectedForMonitoring: boolean;
-    }> = [];
-    for (const entry of entries) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-      const record = entry as Record<string, unknown>;
-      if (
-        typeof record.claimId !== 'string'
-        || typeof record.claimNumber !== 'string'
-        || typeof record.version !== 'number'
-        || typeof record.selectedForMonitoring !== 'boolean'
-      ) return null;
-      snapshot.push({
-        claimId: record.claimId,
-        claimNumber: record.claimNumber,
-        version: record.version,
-        selectedForMonitoring: record.selectedForMonitoring,
-      });
-    }
-    return snapshot.sort((left, right) =>
-      left.claimNumber.localeCompare(right.claimNumber) || left.claimId.localeCompare(right.claimId),
-    );
-  };
-  const stored = normalize(provenance.currentClaimVersions);
-  const current = normalize(currentClaimVersionSnapshot(patent));
-  return stored !== null && current !== null && JSON.stringify(stored) === JSON.stringify(current);
 }
 
 const recommendationLabel = (value: Recommendation) => value === 'NOT_ANALYZED' ? 'Not analyzed' : value;
@@ -177,14 +146,6 @@ const recommendationPanelTone = (value: Recommendation) => value === 'NOT_ANALYZ
     : value === 'REVIEW'
       ? 'border-[#dcc69c] bg-[#f6f0e4]'
       : 'border-red-200 bg-red-50/70';
-const metricValueTone = (value: string) => {
-  const normalized = value.trim().toLowerCase();
-  if (['high', 'broad', 'good', 'strong', 'maintain'].includes(normalized)) return 'text-emerald-700';
-  if (['medium', 'moderate', 'review'].includes(normalized)) return 'text-[#80643c]';
-  if (['low', 'narrow', 'poor', 'weak'].includes(normalized)) return 'text-red-700';
-  return 'text-slate-400';
-};
-
 function dateLabel(value?: string | null) {
   return formatPatentDate(value);
 }
@@ -225,7 +186,7 @@ async function downloadPortfolioWorkbook(workspace: ProjectWorkspaceData, includ
     ['Non-archived — Not analyzed', countByRecommendation('NOT_ANALYZED')],
     ['Total claims', patents.reduce((total, patent) => total + patent.claims.length, 0)],
     ['Claims selected for monitoring', patents.reduce((total, patent) => total + patent.claims.filter((claim) => claim.selectedForMonitoring).length, 0)],
-    ['Recorded analysis runs', workspace.analysisRuns.filter((run) => run.patentId && patents.some((patent) => patent.publicId === run.patentId)).length],
+    ['Recorded analysis runs', workspace.analysisRuns.filter((run) => !analysisRunIsMetric(run) && run.patentId && patents.some((patent) => patent.publicId === run.patentId)).length],
   ]);
   analytics.mergeCells('A1:B1');
   analytics.getCell('A1').font = { bold: true, size: 16, color: { argb: 'FF173A63' } };
@@ -252,7 +213,7 @@ async function downloadPortfolioWorkbook(workspace: ProjectWorkspaceData, includ
   const detailSheet = workbook.addWorksheet('Patent Details');
   detailSheet.addRow(detailHeaders);
   for (const patent of patents) {
-    const latestAnalysis = analysisByPatent.get(patent.publicId)?.[0];
+    const latestAnalysis = latestNarrativeRun(analysisByPatent.get(patent.publicId) ?? []);
     const row: (string | number | boolean | Date | null)[] = [
       patent.publicId, patent.projectId, patent.patentNumber, patent.title, patent.applicationNumber ?? '',
       patent.filingDate ?? '', patent.issueDate ?? '', patent.earliestPriorityDate ?? '', patent.assignee ?? '',
@@ -287,7 +248,7 @@ async function downloadPortfolioWorkbook(workspace: ProjectWorkspaceData, includ
   }
 
   const analysisSheet = workbook.addWorksheet('Analysis Records');
-  analysisSheet.addRow(['Patent Number', 'Claim Number', 'Analysis ID', 'Provider', 'Triage', 'Review Status', 'Analysis Summary', 'Created At', 'Reviews']);
+  analysisSheet.addRow(['Patent Number', 'Claim Number', 'Analysis ID', 'Provider', 'Triage', 'Review Status', 'Analysis Summary', 'Created At', 'Reviews', 'Analysis Type']);
   for (const run of workspace.analysisRuns) {
     const patent = patents.find((item) => item.publicId === run.patentId);
     if (!patent) continue;
@@ -296,6 +257,7 @@ async function downloadPortfolioWorkbook(workspace: ProjectWorkspaceData, includ
       patent.patentNumber, claim?.claimNumber ?? '', run.publicId, run.provider, run.triage,
       run.reviewStatus, run.summary, run.createdAt,
       run.reviews.map((review) => `${review.createdAt} — ${review.status}: ${review.note}`).join('\n'),
+      run.analysisType,
     ]);
   }
 
@@ -445,7 +407,7 @@ function PatentRowActions({
 }
 
 function MetricBreakdownItem({ label, fullLabel, value }: { label: string; fullLabel: string; value: string }) {
-  return <span title={`${fullLabel}: ${value === '—' ? 'Not analyzed' : value}`} className="whitespace-nowrap text-[10px]"><span className="text-muted-foreground">{label}:</span> <span className={`font-bold ${metricValueTone(value)}`}>{value}</span></span>;
+  return <span title={`${fullLabel}: ${value === '—' ? 'Not analyzed' : value}`} className="whitespace-nowrap text-[10px]"><span className="text-muted-foreground">{label}:</span> <span className="font-bold text-foreground">{value}</span></span>;
 }
 
 function RecommendationPill({ value }: { value: Recommendation }) {
@@ -454,30 +416,70 @@ function RecommendationPill({ value }: { value: Recommendation }) {
 
 function MetricDetailsDialog({
   metric,
-  latestSummary,
-  analyzedAt,
+  result,
+  valueLabel,
   onClose,
 }: {
   metric: { title: string; purpose: string };
-  latestSummary?: string;
-  analyzedAt?: string;
+  result: CurrentMetric | null | undefined;
+  valueLabel: string;
   onClose: () => void;
 }) {
   return <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/45 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-    <section role="dialog" aria-modal="true" aria-labelledby="metric-details-title" className="w-full max-w-lg rounded-2xl border border-border bg-card p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+    <section role="dialog" aria-modal="true" aria-labelledby="metric-details-title" className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}>
       <div className="flex items-start justify-between gap-4">
-        <div><p className="text-[10px] font-bold uppercase tracking-[0.14em] text-primary">AI metric details</p><h2 id="metric-details-title" className="mt-1 font-display text-lg font-semibold">{metric.title}</h2></div>
+        <div><p className="text-[10px] font-bold uppercase tracking-[0.14em] text-primary">AI metric details</p><h2 id="metric-details-title" className="mt-1 font-display text-lg font-semibold">{metric.title}: {valueLabel}</h2></div>
         <button type="button" onClick={onClose} aria-label="Close metric details" className="rounded-lg p-2 text-muted-foreground hover:bg-muted"><X className="h-4 w-4" /></button>
       </div>
-      <div className="mt-4 space-y-4 text-sm">
+      <div className="mt-4 min-h-0 space-y-4 overflow-y-auto text-sm">
         <div><p className="text-xs font-semibold text-foreground">What this metric represents</p><p className="mt-1 leading-5 text-muted-foreground">{metric.purpose}</p></div>
         <div className="rounded-xl bg-muted/40 p-3">
           <p className="text-xs font-semibold text-foreground">Rationale</p>
-          {latestSummary?.trim()
-            ? <><p className="mt-1 text-[10px] text-muted-foreground">Latest overall analysis context{analyzedAt ? ` · ${dateLabel(analyzedAt)}` : ''}. This is not a metric-specific explanation.</p><p className="mt-2 whitespace-pre-wrap text-xs leading-5 text-foreground">{latestSummary}</p></>
-            : <p className="mt-1 text-xs leading-5 text-muted-foreground">No analysis rationale is recorded for this patent yet. The metric value and its supporting rationale will appear here after an analysis is completed.</p>}
+          <p className="mt-1 whitespace-pre-wrap text-xs leading-5 text-foreground">{result ? result.rationale : 'No rationale is recorded for this patent yet.'}</p>
         </div>
+        {result && result.drivers.length > 0 && <div>
+          <p className="text-xs font-semibold text-foreground">Claim language</p>
+          <ul className="mt-1 space-y-2 text-xs leading-5">{result.drivers.map((driver, index) => <li key={index}><span className="font-semibold">Claim {driver.claimNumber}:</span> “{driver.quote}”{driver.note && <p className="text-muted-foreground">{driver.note}</p>}</li>)}</ul>
+        </div>}
+        {result && result.sources.length > 0 && <div>
+          <p className="text-xs font-semibold text-foreground">Sources</p>
+          <ul className="mt-1 space-y-1 text-xs leading-5">{result.sources.map((source, index) => {
+            const href = safeExternalUrl(source.url);
+            return <li key={index} className="break-words">{href ? <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary underline">{source.title}</a> : source.title}</li>;
+          })}</ul>
+        </div>}
+        {result && <p className="text-[10px] text-muted-foreground">Recorded {dateLabel(result.createdAt)} · Firm AI (Azure)</p>}
       </div>
+      <p className="mt-4 text-[10px] font-medium text-muted-foreground">AI-generated indicator based on public USPTO data and public sources.</p>
+    </section>
+  </div>;
+}
+
+function ForwardCitationsDialog({ patent, onClose }: { patent: MonitoredPatent; onClose: () => void }) {
+  const citations = patent.forwardCitations;
+  const citing = useCitingPatents(patent.publicId, citations?.retrievedAt);
+  return <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/45 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <section role="dialog" aria-modal="true" aria-labelledby="citation-details-title" className="flex max-h-[85vh] w-full max-w-lg flex-col rounded-2xl border border-border bg-card p-5 shadow-2xl" onClick={(event) => event.stopPropagation()}>
+      <div className="flex items-start justify-between gap-4">
+        <div><p className="text-[10px] font-bold uppercase tracking-[0.14em] text-primary">USPTO data</p><h2 id="citation-details-title" className="mt-1 font-display text-lg font-semibold">{metricDetails.citations.title}: {citationLabel(citations)}</h2></div>
+        <button type="button" onClick={onClose} aria-label="Close forward citations" className="rounded-lg p-2 text-muted-foreground hover:bg-muted"><X className="h-4 w-4" /></button>
+      </div>
+      <p className="mt-3 text-sm leading-5 text-muted-foreground">{metricDetails.citations.purpose}</p>
+      {citations
+        ? <>
+            <div className="mt-3 min-h-0 overflow-y-auto rounded-xl bg-muted/40 p-3 text-xs">
+              {citing.isPending && <p role="status">Loading citing patents…</p>}
+              {citing.isError && <p role="alert" className="text-red-700">The citing patents could not be loaded.</p>}
+              {citing.data && !citing.data.citingPatents.length && <p>No later U.S. patents citing this one were found.</p>}
+              <ul className="space-y-2.5">{citing.data?.citingPatents.map((item) => <li key={item.patentNumber}>
+                <a href={googlePatentsUrl(`US${item.patentNumber}`)} target="_blank" rel="noopener noreferrer" className="font-semibold text-primary underline">US{item.patentNumber}</a>
+                {item.title && <span> · {item.title}</span>}
+                <p className="text-[10px] text-muted-foreground">{[item.grantDate ? dateLabel(item.grantDate) : null, item.assignee].filter(Boolean).join(' · ')}</p>
+              </li>)}</ul>
+            </div>
+            <p className="mt-3 text-[10px] text-muted-foreground">Retrieved {dateLabel(citations.retrievedAt)} from USPTO, covering patents granted through {dateLabel(citations.dataThrough)}.</p>
+          </>
+        : <p className="mt-3 text-xs text-muted-foreground">Forward citations have not been retrieved for this patent.</p>}
     </section>
   </div>;
 }
@@ -575,7 +577,7 @@ export default function ProjectWorkspace() {
   const previewPatent = usePreviewPatentImport(projectId);
   const assigneeSearch = useSearchPatentsByAssignee(projectId);
   const commitPatent = useCommitPatentImport(projectId);
-  const requestOverview = useRequestPatentOverview(projectId);
+  const requestAnalysis = useRequestPatentAnalysis(projectId);
 
   const [filter, setFilter] = useState<PatentFilter>('ALL');
   const [search, setSearch] = useState('');
@@ -595,12 +597,10 @@ export default function ProjectWorkspace() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [claimSelectionId, setClaimSelectionId] = useState<string | null>(null);
   const [selectedMetric, setSelectedMetric] = useState<MetricKey | null>(null);
-  const [overviewAttempts, setOverviewAttempts] = useState<Record<string, {
-    status: 'analyzing' | 'failed';
-    message?: string;
-  }>>({});
+  const [analyzingPatentId, setAnalyzingPatentId] = useState<string | null>(null);
   const [overviewBatchProgress, setOverviewBatchProgress] = useState<{ completed: number; total: number } | null>(null);
   const automaticOverviewRequests = useRef(new Set<string>());
+  const analysisQueue = useRef<Promise<void>>(Promise.resolve());
   const [addOpen, setAddOpen] = useState(false);
   const [patentNumbers, setPatentNumbers] = useState('');
   const [assigneeSearchText, setAssigneeSearchText] = useState('');
@@ -637,28 +637,25 @@ export default function ProjectWorkspace() {
 
   const canCreateWorkProduct = access?.user?.role !== 'CLIENT';
   const canManageMonitoring = access?.user?.role === 'ADMIN' || access?.user?.role === 'ATTORNEY';
+  const analyzePatent = async (patentId: string) => {
+    setAnalyzingPatentId(patentId);
+    try {
+      await requestAnalysisWithRetry(requestAnalysis.mutateAsync, patentId);
+    } catch (error) {
+      // Nothing to show: saved content stays, and missing sections read "Not analyzed".
+      console.warn('Patent analysis was not completed:', error instanceof Error ? error.message : error);
+    }
+    setAnalyzingPatentId(null);
+  };
+  // Every request from this page goes through one queue, one patent at a time.
+  const enqueueAnalysis = (patentId: string) => {
+    analysisQueue.current = analysisQueue.current.then(() => analyzePatent(patentId));
+    return analysisQueue.current;
+  };
   const analyzePatentsSequentially = async (patentIds: string[]) => {
     setOverviewBatchProgress({ completed: 0, total: patentIds.length });
-    let completed = 0;
-    for (const patentId of patentIds) {
-      setOverviewAttempts((current) => ({ ...current, [patentId]: { status: 'analyzing' } }));
-      try {
-        await requestOverviewWithRetry(requestOverview.mutateAsync, patentId);
-        setOverviewAttempts((current) => {
-          const next = { ...current };
-          delete next[patentId];
-          return next;
-        });
-      } catch (error) {
-        setOverviewAttempts((current) => ({
-          ...current,
-          [patentId]: { status: 'failed', message: overviewRequestErrorMessage(error) },
-        }));
-      } finally {
-        completed += 1;
-        setOverviewBatchProgress({ completed, total: patentIds.length });
-      }
-    }
+    await Promise.all(patentIds.map((patentId) => enqueueAnalysis(patentId).then(() =>
+      setOverviewBatchProgress((current) => current && { ...current, completed: current.completed + 1 }))));
     setOverviewBatchProgress(null);
   };
   useEffect(() => {
@@ -669,42 +666,17 @@ export default function ProjectWorkspace() {
     ) return;
 
     const pending = data.patents
-      .filter((patent) => !data.analysisRuns.some((run) =>
-        run.patentId === patent.publicId
-        && run.analysisType === 'OVERVIEW'
-        && overviewMatchesCurrentState(run, patent, data.aiConfig.currentOverviewPromptVersion),
-      ))
+      .filter((patent) => needsAnalysis(patent.analysis))
       .map((patent) => ({
         patent,
         key: `${patent.publicId}:${data.aiConfig.currentOverviewPromptVersion}:${JSON.stringify(currentClaimVersionSnapshot(patent))}`,
       }))
       .filter(({ key }) => !automaticOverviewRequests.current.has(key));
-
-    if (!pending.length) return;
-    for (const { key } of pending) automaticOverviewRequests.current.add(key);
-
-    void (async () => {
-      for (const { patent } of pending) {
-        setOverviewAttempts((current) => ({
-          ...current,
-          [patent.publicId]: { status: 'analyzing' },
-        }));
-        try {
-          await requestOverviewWithRetry(requestOverview.mutateAsync, patent.publicId);
-          setOverviewAttempts((current) => {
-            const next = { ...current };
-            delete next[patent.publicId];
-            return next;
-          });
-        } catch (error) {
-          setOverviewAttempts((current) => ({
-            ...current,
-            [patent.publicId]: { status: 'failed', message: overviewRequestErrorMessage(error) },
-          }));
-        }
-      }
-    })();
-  }, [access?.user?.publicId, data, requestOverview.mutateAsync]);
+    for (const { key, patent } of pending) {
+      automaticOverviewRequests.current.add(key);
+      void enqueueAnalysis(patent.publicId);
+    }
+  }, [access?.user?.publicId, data, requestAnalysis.mutateAsync]);
   const exportPortfolio = async () => {
     if (!data || exporting) return;
     setExporting(true);
@@ -732,20 +704,18 @@ export default function ProjectWorkspace() {
         || (monitorFilter === 'ACTIVE' && patent.monitoringActive)
         || (monitorFilter === 'PAUSED' && !patent.monitoringActive);
       const matchesRecommendation = recommendationFilter === 'ALL' || patent.recommendation === recommendationFilter;
-      const matchesClaimScope = claimScopeFilter === 'ALL' || emptyMetric === claimScopeFilter;
-      const matchesDetectability = detectabilityFilter === 'ALL' || emptyMetric === detectabilityFilter;
-      const matchesValidity = validityFilter === 'ALL' || emptyMetric === validityFilter;
-      const matchesInfringement = infringementFilter === 'ALL' || emptyMetric === infringementFilter;
-      const citations = null;
-      const matchesCitationRange = (minimumCitations === null || (citations !== null && citations >= minimumCitations))
-        && (maximumCitations === null || (citations !== null && citations <= maximumCitations));
+      const matchesClaimScope = matchesMetricFilter(patent.analysis, 'claimScope', claimScopeFilter);
+      const matchesDetectability = matchesMetricFilter(patent.analysis, 'detectability', detectabilityFilter);
+      const matchesValidity = matchesMetricFilter(patent.analysis, 'validity', validityFilter);
+      const matchesInfringement = matchesMetricFilter(patent.analysis, 'infringement', infringementFilter);
+      const matchesCitationRange = citationsInRange(patent.forwardCitations?.count ?? null, minimumCitations, maximumCitations);
       return matchesFilter && matchesSearch && matchesMonitoring && matchesRecommendation && matchesClaimScope && matchesDetectability && matchesValidity && matchesInfringement && matchesCitationRange;
     });
     return [...filtered].sort((left, right) => {
       let comparison = 0;
       if (sortKey === 'patent') comparison = left.patentNumber.localeCompare(right.patentNumber, undefined, { numeric: true });
       if (sortKey === 'recommendation') comparison = recommendationLabel(left.recommendation).localeCompare(recommendationLabel(right.recommendation));
-      if (sortKey === 'citations') comparison = 0;
+      if (sortKey === 'citations') comparison = compareCitations(left.forwardCitations?.count ?? null, right.forwardCitations?.count ?? null);
       return sortDirection === 'asc' ? comparison : comparison * -1;
     });
   }, [claimScopeFilter, citationMax, citationMin, data?.patents, detectabilityFilter, filter, infringementFilter, monitorFilter, recommendationFilter, search, sortDirection, sortKey, validityFilter]);
@@ -1063,15 +1033,11 @@ export default function ProjectWorkspace() {
                 {canManageMonitoring && data?.aiConfig.connected && (
                   <button
                     type="button"
-                    disabled={overviewBatchProgress !== null || requestOverview.isPending}
+                    disabled={overviewBatchProgress !== null || requestAnalysis.isPending}
                     onClick={() => {
                       const unanalyzed = patents
                         .filter((patent) => !patent.archivedAt)
-                        .filter((patent) => !data.analysisRuns.some((run) =>
-                          run.patentId === patent.publicId
-                          && run.analysisType === 'OVERVIEW'
-                          && overviewMatchesCurrentState(run, patent, data.aiConfig.currentOverviewPromptVersion),
-                        ))
+                        .filter((patent) => needsAnalysis(patent.analysis))
                         .map((patent) => patent.publicId);
                       if (unanalyzed.length) void analyzePatentsSequentially(unanalyzed);
                     }}
@@ -1143,13 +1109,8 @@ export default function ProjectWorkspace() {
               const expanded = expandedId === patent.publicId;
               const selectedClaimsForMonitoring = patent.claims.filter((claim) => claim.selectedForMonitoring);
               const findings = data.analysisRuns.filter((run) => run.patentId === patent.publicId);
-              const currentOverview = findings.find((run) =>
-                run.analysisType === 'OVERVIEW'
-                && overviewMatchesCurrentState(run, patent, data.aiConfig.currentOverviewPromptVersion),
-              );
-              const latestOverview = currentOverview
-                ?? findings.find((run) => run.analysisType === 'OVERVIEW');
-              const overviewAttempt = overviewAttempts[patent.publicId];
+              const latestOverview = patent.analysis?.overview;
+              const analyzing = analyzingPatentId === patent.publicId;
               const latestFinding = latestOverview ?? findings[0];
               const nextFee = patent.nextMaintenanceFee;
               const toggleExpanded = () => {
@@ -1170,11 +1131,11 @@ export default function ProjectWorkspace() {
                     <div className="flex min-w-0 items-center gap-2"><span className="hidden shrink-0 text-muted-foreground md:block">{expanded ? <ChevronDown className="h-4 w-4 text-primary" /> : <ChevronRight className="h-4 w-4" />}</span><div className="min-w-0"><p className="font-mono text-sm font-semibold tracking-tight text-foreground">{patent.patentNumber}</p><p className="truncate text-xs text-muted-foreground">{patent.title || 'Title unavailable'}</p></div></div>
                     <div><RecommendationPill value={patent.recommendation} /></div>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <MetricBreakdownItem label="Claims" fullLabel="Claim scope" value="—" /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
-                      <MetricBreakdownItem label="Detect" fullLabel="Detectability" value="—" /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
-                      <MetricBreakdownItem label="Validity" fullLabel="Validity" value="—" /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
-                      <MetricBreakdownItem label="Infringe" fullLabel="Infringement" value="—" /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
-                      <MetricBreakdownItem label="Fwd cites" fullLabel="Forward citations" value="—" />
+                      <MetricBreakdownItem label="Claims" fullLabel="Claim scope" value={metricInitial(patent.analysis, 'claimScope')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                      <MetricBreakdownItem label="Detect" fullLabel="Detectability" value={metricInitial(patent.analysis, 'detectability')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                      <MetricBreakdownItem label="Validity" fullLabel="Validity" value={metricInitial(patent.analysis, 'validity')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                      <MetricBreakdownItem label="Infringe" fullLabel="Infringement" value={metricInitial(patent.analysis, 'infringement')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                      <MetricBreakdownItem label="Fwd cites" fullLabel="Forward citations" value={citationLabel(patent.forwardCitations)} />
                     </div>
                     <div className="ml-auto"><PatentRowActions patent={patent} canManageMonitoring={canManageMonitoring} /></div>
                   </div>
@@ -1192,33 +1153,28 @@ export default function ProjectWorkspace() {
                             <div className="flex items-center gap-2"><Sparkles className="h-3.5 w-3.5 text-primary" /><h3 className="text-sm font-semibold">AI overview</h3></div>
                              {latestOverview?.summary ? (
                                <>
-                                 {!currentOverview && <p className="mt-1.5 text-[10px] font-semibold text-amber-800">Showing a saved overview from an earlier claim or prompt version; it may be out of date.</p>}
-                                 {overviewAttempt?.status === 'analyzing' && <p className="mt-1.5 text-xs leading-4 text-muted-foreground" role="status">Generating the current overview…</p>}
-                                 {overviewAttempt?.status === 'failed' && <p className="mt-1.5 text-xs leading-4 text-red-700" role="alert">Could not generate the current overview: {overviewAttempt.message} The saved overview remains available.</p>}
                                  <p className="mt-1.5 whitespace-pre-wrap text-xs leading-4 text-foreground">{latestOverview.summary}</p>
                                  <p className="mt-1.5 text-[10px] font-medium text-muted-foreground">AI-generated summary from public USPTO data. Not legal advice; verify against the file history.</p>
                                  <p className="mt-1.5 text-[10px] text-muted-foreground">Recorded {dateLabel(latestOverview.createdAt)} · Firm AI (Azure)</p>
                                </>
-                             ) : overviewAttempt?.status === 'analyzing'
+                             ) : analyzing
                                ? <p className="mt-1.5 text-xs leading-4 text-muted-foreground" role="status">Analyzing…</p>
-                               : overviewAttempt?.status === 'failed'
-                                 ? <p className="mt-1.5 text-xs leading-4 text-red-700" role="alert">Not analyzed: {overviewAttempt.message}</p>
-                                 : !data.aiConfig.connected
+                               : !data.aiConfig.connected
                                    ? <p className="mt-1.5 text-xs leading-4 text-muted-foreground">Firm AI is not configured; no overview request was sent.</p>
-                                   : <p className="mt-1.5 text-xs leading-4 text-muted-foreground">No AI overview has been recorded for this patent.</p>}
+                                   : <p className="mt-1.5 text-xs leading-4 text-muted-foreground">{patent.claims.some((claim) => claim.claimType === 'INDEPENDENT' && claim.selectedForMonitoring) ? 'The AI overview is not available yet.' : 'Select an independent claim to generate the AI overview and metrics.'}</p>}
                           </section>
                           <section className="order-1 rounded-xl border border-border bg-card p-2.5">
-                             <div className="flex items-center justify-between gap-2"><div><h3 className="text-sm font-semibold">AI metrics</h3><p className="mt-0.5 text-[10px] text-muted-foreground">Select a score for details.</p></div><Sparkles className="h-3.5 w-3.5 text-primary" /></div>
+                             <div className="flex items-center justify-between gap-2"><div><h3 className="text-sm font-semibold">AI metrics</h3><p className="mt-0.5 text-[10px] text-muted-foreground">Select a metric for details.</p></div><Sparkles className="h-3.5 w-3.5 text-primary" /></div>
                              <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
                               {([
-                                ['claimScope', 'Claim scope', 'Not analyzed'],
-                                ['detectability', 'Detectability', 'Not analyzed'],
-                                ['validity', 'Validity', 'Not analyzed'],
-                                ['infringement', 'Infringement', 'Not analyzed'],
-                                ['citations', 'Forward Citations', '—'],
+                                ['claimScope', 'Claim scope', metricTileLabel(patent.analysis, 'claimScope', analyzing)],
+                                ['detectability', 'Detectability', metricTileLabel(patent.analysis, 'detectability', analyzing)],
+                                ['validity', 'Validity', metricTileLabel(patent.analysis, 'validity', analyzing)],
+                                ['infringement', 'Infringement', metricTileLabel(patent.analysis, 'infringement', analyzing)],
+                                ['citations', 'Forward Citations', citationLabel(patent.forwardCitations)],
                                ] as const).map(([key, label, value]) => <button key={key} type="button" onClick={(event) => { event.stopPropagation(); setSelectedMetric(key); }} className="flex min-h-11 min-w-0 flex-col justify-center rounded-lg border border-border bg-muted/25 px-2 py-1.5 text-left transition hover:border-primary/30 hover:bg-primary/[0.035] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary">
                                  <span className="truncate text-[9px] font-bold uppercase tracking-[0.06em] text-muted-foreground">{label}</span>
-                                 <span className="mt-0.5 truncate text-[11px] font-semibold text-muted-foreground">{value}</span>
+                                 <span className="mt-0.5 truncate text-[11px] font-semibold text-foreground">{value}</span>
                               </button>)}
                             </div>
                           </section>
@@ -1245,7 +1201,8 @@ export default function ProjectWorkspace() {
                        {canManageMonitoring && <AttorneyNotesPanel patent={patent} canEdit={canManageMonitoring} />}
                      </div>
                        <div className="mt-3 flex flex-wrap items-center gap-2"><a href={googlePatentsUrl(patent.patentNumber)} target="_blank" rel="noopener noreferrer" onClick={(event) => event.stopPropagation()} className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-muted/50">Open in Google Patents <ExternalLink className="h-3.5 w-3.5" /></a><a href={espacenetUrl(patent.patentNumber)} target="_blank" rel="noopener noreferrer" onClick={(event) => event.stopPropagation()} className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-muted/50">Open in Espacenet <ExternalLink className="h-3.5 w-3.5" /></a><span className="ml-auto text-[11px] text-muted-foreground">Last analyzed {dateLabel(patent.lastAnalyzedAt || latestFinding?.createdAt)}</span></div>
-                      {selectedMetric && <MetricDetailsDialog metric={metricDetails[selectedMetric]} latestSummary={latestFinding?.summary} analyzedAt={latestFinding?.createdAt} onClose={() => setSelectedMetric(null)} />}
+                      {selectedMetric === 'citations' && <ForwardCitationsDialog patent={patent} onClose={() => setSelectedMetric(null)} />}
+                      {selectedMetric && selectedMetric !== 'citations' && <MetricDetailsDialog metric={metricDetails[selectedMetric]} result={patent.analysis?.metrics[selectedMetric]} valueLabel={metricTileLabel(patent.analysis, selectedMetric, analyzing)} onClose={() => setSelectedMetric(null)} />}
                    </div>}
                    {claimSelectionId === patent.publicId && <ClaimViewerModal key={patent.publicId} patent={patent} canEdit={canManageMonitoring} onClose={() => setClaimSelectionId(null)} />}
                 </div>
