@@ -487,3 +487,29 @@ test("the metrics version changes with the cases, not with the approval note; th
   assert.equal(METRICS_PROMPT_VERSION, `metrics-v1-${packVersion()}`);
   assert.ok(METRICS_PROMPT_VERSION.length <= 80);
 });
+
+const COURTLISTENER = "https://www.courtlistener.com/opinion/5034106/universal-secure-registry-llc-v-apple-inc/";
+const JUSTIA_DOCKET = "https://law.justia.com/cases/federal/appellate-courts/cafc/20-2044/20-2044-2021-08-26.html";
+const SEARCHED_CASE = "In Universal Secure Registry v. Apple, the court treated similar payment claims as ineligible.";
+
+test("the metrics instructions send searched decisions to CourtListener, whose addresses name the parties", () => {
+  assert.match(METRICS_INSTRUCTIONS, /courtlistener\.com/);
+  assert.match(METRICS_INSTRUCTIONS, /docket number/);
+  assert.doesNotMatch(OVERVIEW_INSTRUCTIONS, /courtlistener/i);
+});
+
+test("a searched decision is accepted from a CourtListener address naming the parties, not from a docket-number address", () => {
+  accept({ rationale: SEARCHED_CASE, sources: [{ title: "x", url: COURTLISTENER }] }, [{ url: COURTLISTENER, title: null }]);
+  reject({ rationale: SEARCHED_CASE, sources: [{ title: "x", url: JUSTIA_DOCKET }] }, [{ url: JUSTIA_DOCKET, title: null }]);
+});
+
+test("the case-name rejection tells the model how to fix it, without quoting generated text", () => {
+  try {
+    accept({ rationale: SEARCHED_CASE, sources: [{ title: "x", url: JUSTIA_DOCKET }] }, [{ url: JUSTIA_DOCKET, title: null }]);
+    assert.fail();
+  } catch (error) {
+    assert.ok(error instanceof SectionRejection);
+    assert.match(error.message, /CourtListener/);
+    assert.doesNotMatch(error.message, /Universal/);
+  }
+});

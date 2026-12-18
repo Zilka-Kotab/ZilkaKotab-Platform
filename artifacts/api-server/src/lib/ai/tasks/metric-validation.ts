@@ -163,7 +163,7 @@ function checkCaseNames(metric: Metric, text: string, input: PatentAnalysisInput
     return url !== null && isCourtSource(url);
   }).map(sourceText);
   const reject = (name: string): never => {
-    throw new SectionRejection("The text names a court decision that is not in the reference pack or a returned court source.", name);
+    throw new SectionRejection("The text names a court decision that is not in the reference pack or a returned court source whose title or address names the parties. Cite the CourtListener opinion page for a searched decision, or remove the case name.", name);
   };
   for (const match of text.matchAll(new RegExp(`(${PARTY}) (v\\.?|vs\\.?) (${PARTY})`, "g"))) {
     const [whole, left, separator, right] = match;
