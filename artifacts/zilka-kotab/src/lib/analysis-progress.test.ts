@@ -18,14 +18,24 @@ test("enqueue adds to the queue and total", () => {
   assert.deepEqual(IDLE_PROGRESS.queued, []);
 });
 
-test("enqueue of a patent already pending is ignored", () => {
+test("enqueue of a patent already queued is ignored", () => {
+  const twice = progressEnqueued(progressEnqueued(IDLE_PROGRESS, "b"), "b");
+  assert.deepEqual(twice.queued, ["b"]);
+  assert.equal(twice.total, 1);
+});
+
+test("a patent re-requested while it runs (e.g., its claims changed) runs once more", () => {
   const running = progressStarted(progressEnqueued(IDLE_PROGRESS, "a"), "a");
   const again = progressEnqueued(running, "a");
-  assert.equal(again.total, 1);
-  assert.deepEqual(again.queued, []);
-  const twice = progressEnqueued(progressEnqueued(again, "b"), "b");
-  assert.deepEqual(twice.queued, ["b"]);
-  assert.equal(twice.total, 2);
+  assert.deepEqual(again.queued, ["a"]);
+  assert.equal(again.total, 2);
+  assert.equal(rowAnalysisState(again, "a"), "analyzing");
+  // The first run finishes; the second is still waiting, so the line does not reset.
+  const afterFirst = progressFinished(again, "a");
+  assert.equal(afterFirst.completed, 1);
+  assert.equal(rowAnalysisState(afterFirst, "a"), "queued");
+  const drained = progressFinished(progressStarted(afterFirst, "a"), "a");
+  assert.deepEqual(drained, IDLE_PROGRESS);
 });
 
 test("started moves a patent from queued to active", () => {

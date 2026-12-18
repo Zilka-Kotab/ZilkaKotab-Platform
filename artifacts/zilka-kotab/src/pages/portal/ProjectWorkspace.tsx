@@ -600,7 +600,7 @@ export default function ProjectWorkspace() {
   const [claimSelectionId, setClaimSelectionId] = useState<string | null>(null);
   const [selectedMetric, setSelectedMetric] = useState<MetricKey | null>(null);
   const [progress, setProgress] = useState<AnalysisProgress>(IDLE_PROGRESS);
-  // Mirrors the queue synchronously: the auto-request effect can run twice before a re-render.
+  // Patents waiting in the queue, kept synchronously: the auto-request effect can run twice before a re-render.
   const pendingIds = useRef(new Set<string>());
   const automaticOverviewRequests = useRef(new Set<string>());
   const analysisQueue = useRef<Promise<void>>(Promise.resolve());
@@ -641,6 +641,8 @@ export default function ProjectWorkspace() {
   const canCreateWorkProduct = access?.user?.role !== 'CLIENT';
   const canManageMonitoring = access?.user?.role === 'ADMIN' || access?.user?.role === 'ATTORNEY';
   const analyzePatent = async (patentId: string) => {
+    // No longer waiting: a re-request from here on (e.g., claims changed mid-run) queues one more run.
+    pendingIds.current.delete(patentId);
     setProgress((current) => progressStarted(current, patentId));
     try {
       // The overview first, so it appears while the slower metrics call runs. A part that is
@@ -654,7 +656,6 @@ export default function ProjectWorkspace() {
         }
       }
     } finally {
-      pendingIds.current.delete(patentId);
       setProgress((current) => progressFinished(current, patentId));
     }
   };

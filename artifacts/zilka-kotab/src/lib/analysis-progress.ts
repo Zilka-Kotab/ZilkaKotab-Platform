@@ -12,9 +12,12 @@ export function isPending(progress: AnalysisProgress, patentId: string): boolean
   return progress.active === patentId || progress.queued.includes(patentId);
 }
 
-/** A patent already running or waiting is not counted twice. */
+/**
+ * A patent already waiting is not counted twice. A patent that is running can be queued once
+ * more (e.g., its claims changed mid-run), so the new request is not lost.
+ */
 export function progressEnqueued(progress: AnalysisProgress, patentId: string): AnalysisProgress {
-  if (isPending(progress, patentId)) return progress;
+  if (progress.queued.includes(patentId)) return progress;
   return { ...progress, queued: [...progress.queued, patentId], total: progress.total + 1 };
 }
 
