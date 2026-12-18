@@ -13,6 +13,7 @@ import {
   Filter,
   History,
   Info,
+  Loader2,
   LockKeyhole,
   MoreHorizontal,
   PauseCircle,
@@ -50,6 +51,7 @@ import type { AnalysisPart, AssigneePatentMatch, AttorneyNote, CurrentMetric, Mo
 import { getEligibleAssigneePatentNumbers, getSelectedEligibleAssigneePatentNumbers, isAssigneePatentAlreadyAdded } from '@/lib/assignee-search';
 import { citationLabel, citationsInRange, compareCitations } from '@/lib/forward-citations';
 import { analysisRunIsMetric, latestNarrativeRun, matchesMetricFilter, metricInitial, metricTileLabel, needsAnalysis, safeExternalUrl } from '@/lib/patent-metrics';
+import { IDLE_PROGRESS, progressEnqueued, progressFinished, progressStarted, progressStatusLabel, rowAnalysisState, type AnalysisProgress } from '@/lib/analysis-progress';
 import { formatPatentDate } from '@/lib/patent-date-format';
 
 const providerLabels = {
@@ -597,8 +599,9 @@ export default function ProjectWorkspace() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [claimSelectionId, setClaimSelectionId] = useState<string | null>(null);
   const [selectedMetric, setSelectedMetric] = useState<MetricKey | null>(null);
-  const [analyzingPatentId, setAnalyzingPatentId] = useState<string | null>(null);
-  const [overviewBatchProgress, setOverviewBatchProgress] = useState<{ completed: number; total: number } | null>(null);
+  const [progress, setProgress] = useState<AnalysisProgress>(IDLE_PROGRESS);
+  // Mirrors the queue synchronously: the auto-request effect can run twice before a re-render.
+  const pendingIds = useRef(new Set<string>());
   const automaticOverviewRequests = useRef(new Set<string>());
   const analysisQueue = useRef<Promise<void>>(Promise.resolve());
   const [addOpen, setAddOpen] = useState(false);
@@ -638,29 +641,33 @@ export default function ProjectWorkspace() {
   const canCreateWorkProduct = access?.user?.role !== 'CLIENT';
   const canManageMonitoring = access?.user?.role === 'ADMIN' || access?.user?.role === 'ATTORNEY';
   const analyzePatent = async (patentId: string) => {
-    setAnalyzingPatentId(patentId);
-    // The overview first, so it appears while the slower metrics call runs. A part that is
-    // already current returns at once without an AI call, and a failed overview never blocks the metrics.
-    for (const part of ['overview', 'metrics'] as const) {
-      try {
-        await requestAnalysisWithRetry(requestAnalysis.mutateAsync, patentId, part);
-      } catch (error) {
-        // Nothing to show: saved content stays, and missing sections read "Not analyzed".
-        console.warn(`Patent ${part} analysis was not completed:`, error instanceof Error ? error.message : error);
+    setProgress((current) => progressStarted(current, patentId));
+    try {
+      // The overview first, so it appears while the slower metrics call runs. A part that is
+      // already current returns at once without an AI call, and a failed overview never blocks the metrics.
+      for (const part of ['overview', 'metrics'] as const) {
+        try {
+          await requestAnalysisWithRetry(requestAnalysis.mutateAsync, patentId, part);
+        } catch (error) {
+          // Nothing to show: saved content stays, and missing sections read "Not analyzed".
+          console.warn(`Patent ${part} analysis was not completed:`, error instanceof Error ? error.message : error);
+        }
       }
+    } finally {
+      pendingIds.current.delete(patentId);
+      setProgress((current) => progressFinished(current, patentId));
     }
-    setAnalyzingPatentId(null);
   };
   // Every request from this page goes through one queue, one patent at a time.
   const enqueueAnalysis = (patentId: string) => {
+    if (pendingIds.current.has(patentId)) return analysisQueue.current;
+    pendingIds.current.add(patentId);
+    setProgress((current) => progressEnqueued(current, patentId));
     analysisQueue.current = analysisQueue.current.then(() => analyzePatent(patentId));
     return analysisQueue.current;
   };
   const analyzePatentsSequentially = async (patentIds: string[]) => {
-    setOverviewBatchProgress({ completed: 0, total: patentIds.length });
-    await Promise.all(patentIds.map((patentId) => enqueueAnalysis(patentId).then(() =>
-      setOverviewBatchProgress((current) => current && { ...current, completed: current.completed + 1 }))));
-    setOverviewBatchProgress(null);
+    await Promise.all(patentIds.map(enqueueAnalysis));
   };
   useEffect(() => {
     if (
@@ -1037,7 +1044,7 @@ export default function ProjectWorkspace() {
                 {canManageMonitoring && data?.aiConfig.connected && (
                   <button
                     type="button"
-                    disabled={overviewBatchProgress !== null || requestAnalysis.isPending}
+                    disabled={progress.total > 0 || requestAnalysis.isPending}
                     onClick={() => {
                       const unanalyzed = patents
                         .filter((patent) => !patent.archivedAt)
@@ -1048,13 +1055,19 @@ export default function ProjectWorkspace() {
                     className="inline-flex h-9 items-center justify-center gap-2 rounded-lg border border-primary/20 bg-primary/5 px-3 text-xs font-semibold text-primary disabled:opacity-50"
                   >
                     <Sparkles className="h-3.5 w-3.5" />
-                    {overviewBatchProgress
-                      ? `Analyzing ${overviewBatchProgress.completed} of ${overviewBatchProgress.total}`
+                    {progress.total > 0
+                      ? `Analyzing ${progress.completed} of ${progress.total}`
                       : 'Analyze unanalyzed'}
                   </button>
                 )}
               </div>
             </div>
+            {progressStatusLabel(progress) && (
+              <p role="status" className="mt-3 flex items-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" aria-hidden="true" />
+                {progressStatusLabel(progress)}
+              </p>
+            )}
             <div className="mt-4 flex max-w-full gap-1 overflow-x-auto rounded-xl bg-muted/70 p-1">
               {([
                 ['ALL', 'All', counts.all],
@@ -1114,7 +1127,8 @@ export default function ProjectWorkspace() {
               const selectedClaimsForMonitoring = patent.claims.filter((claim) => claim.selectedForMonitoring);
               const findings = data.analysisRuns.filter((run) => run.patentId === patent.publicId);
               const latestOverview = patent.analysis?.overview;
-              const analyzing = analyzingPatentId === patent.publicId;
+              const rowState = rowAnalysisState(progress, patent.publicId);
+              const analyzing = rowState === 'analyzing';
               const latestFinding = latestOverview ?? findings[0];
               const nextFee = patent.nextMaintenanceFee;
               const toggleExpanded = () => {
@@ -1135,10 +1149,21 @@ export default function ProjectWorkspace() {
                     <div className="flex min-w-0 items-center gap-2"><span className="hidden shrink-0 text-muted-foreground md:block">{expanded ? <ChevronDown className="h-4 w-4 text-primary" /> : <ChevronRight className="h-4 w-4" />}</span><div className="min-w-0"><p className="font-mono text-sm font-semibold tracking-tight text-foreground">{patent.patentNumber}</p><p className="truncate text-xs text-muted-foreground">{patent.title || 'Title unavailable'}</p></div></div>
                     <div><RecommendationPill value={patent.recommendation} /></div>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <MetricBreakdownItem label="Claims" fullLabel="Claim scope" value={metricInitial(patent.analysis, 'claimScope')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
-                      <MetricBreakdownItem label="Detect" fullLabel="Detectability" value={metricInitial(patent.analysis, 'detectability')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
-                      <MetricBreakdownItem label="Validity" fullLabel="Validity" value={metricInitial(patent.analysis, 'validity')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
-                      <MetricBreakdownItem label="Infringe" fullLabel="Infringement" value={metricInitial(patent.analysis, 'infringement')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                      {rowState === 'idle' ? (
+                        <>
+                          <MetricBreakdownItem label="Claims" fullLabel="Claim scope" value={metricInitial(patent.analysis, 'claimScope')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                          <MetricBreakdownItem label="Detect" fullLabel="Detectability" value={metricInitial(patent.analysis, 'detectability')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                          <MetricBreakdownItem label="Validity" fullLabel="Validity" value={metricInitial(patent.analysis, 'validity')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                          <MetricBreakdownItem label="Infringe" fullLabel="Infringement" value={metricInitial(patent.analysis, 'infringement')} /><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                        </>
+                      ) : (
+                        <>
+                          <span role="status" className={`inline-flex items-center gap-1 whitespace-nowrap text-[10px] font-semibold ${analyzing ? 'text-primary' : 'text-muted-foreground'}`}>
+                            {analyzing && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+                            {analyzing ? 'Analyzing…' : 'Queued'}
+                          </span><span aria-hidden="true" className="text-muted-foreground/50">/</span>
+                        </>
+                      )}
                       <MetricBreakdownItem label="Fwd cites" fullLabel="Forward citations" value={citationLabel(patent.forwardCitations)} />
                     </div>
                     <div className="ml-auto"><PatentRowActions patent={patent} canManageMonitoring={canManageMonitoring} /></div>
@@ -1181,6 +1206,9 @@ export default function ProjectWorkspace() {
                                  <span className="mt-0.5 truncate text-[11px] font-semibold text-foreground">{value}</span>
                               </button>)}
                             </div>
+                            {analyzing && patent.analysis?.missing.some((key) => key !== 'overview') && (
+                              <p className="mt-1.5 text-[10px] text-muted-foreground">Legal analysis usually takes about 20 seconds.</p>
+                            )}
                           </section>
                         </div>
                         <section className="rounded-xl border border-border bg-card p-2.5">
